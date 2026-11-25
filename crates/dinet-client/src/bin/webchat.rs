@@ -360,36 +360,24 @@ fn era_tick(era: &Arc<Mutex<EraNode>>) {
 // ---------------------------------------------------------------------------
 
 /// Фоновый поток: раз в `bg_secs` секунд (не по ходам диалога — по таймеру):
-///   1) ОПЫТ → инфосфера: все хранимые пары диалога пишутся записями
-///      KIND_EXPERIENCE (content-addressed → повторы не плодят записи;
-///      подпись — личный ключ узла 0, id = sha256(canon));
-///   2) МАТЕРИАЛ: микроязыковые пары из памяти, которых реплика ещё не
+///   1) МАТЕРИАЛ: микроязыковые пары из памяти, которых реплика ещё не
 ///      учила, попадают в очередь учителей (в т.ч. после рестарта);
-///   3) ЭРА: при новом материале прокручивается та же era_tick —
+///   2) ЭРА: при новом материале прокручивается та же era_tick —
 ///      дообучение роя без единого хода пользователя.
-fn bg_trainer(st: Arc<ChatState>, node_seed: [u8; 32]) {
-    let bg_sgn = Ed25519Signer::from_seed(&node_seed); // v1: личный ключ узла
+///
+/// Сырые пары диалога в инфосферу НЕ пишутся и в сеть не уходят:
+/// приватность важнее «общего опыта». Наружу идёт только DP-дельта
+/// весов (и то без гарантий ε — см. аудит).
+fn bg_trainer(st: Arc<ChatState>) {
     loop {
         std::thread::sleep(Duration::from_secs(st.bg_secs.max(1)));
 
-        // 1) опыт диалога → инфосфера (дедуп по id беспл. честно)
         let pairs: Vec<LearnPair> = {
             let g = st.session.lock().expect("session lock");
             g.pairs()
         };
-        let mut new_exp = 0usize;
-        {
-            let mut info = st.info.lock().expect("info lock");
-            for p in &pairs {
-                let txt = format!("опыт диалога: {} → {}", p.prompt, p.answer);
-                let rec = craft_entry(&bg_sgn, KIND_EXPERIENCE, p.ts as u32, txt.as_bytes());
-                if info.put(rec) {
-                    new_exp += 1;
-                }
-            }
-        }
 
-        // 2) материал роя: неучённые пары памяти — в очередь учителей
+        // материал роя: неучённые пары памяти — в очередь учителей
         let fresh = {
             let mut e = st.era.lock().expect("era lock");
             let before = e.valid.len();
@@ -401,17 +389,14 @@ fn bg_trainer(st: Arc<ChatState>, node_seed: [u8; 32]) {
             e.valid.len() - before
         };
 
-        // 3) эра по таймеру (без пользователя); при --net материал ждёт
+        // 2) эра по таймеру (без пользователя); при --net материал ждёт
         //    СЕТЕВОЙ эры (нить net-eras) — inline-эра выключена
         let ticks = st.bg_ticks.fetch_add(1, Ordering::Relaxed) + 1;
         if fresh > 0 && !st.net_on {
             era_tick(&st.era);
         }
-        if new_exp > 0 || fresh > 0 {
-            let info_n = st.info.lock().expect("info lock").len();
-            println!(
-                "[фон #{ticks}] опыт +{new_exp} → инфосфера {info_n}; пар реплике +{fresh} → эра роя",
-            );
+        if fresh > 0 {
+            println!("[фон #{ticks}] пар реплике +{fresh} → эра роя (диалоги остаются локально)");
         }
     }
 }
@@ -1304,10 +1289,12 @@ fn turn_model(
     replica: ToyModel,
     on: &mut dyn FnMut(&str),
 ) -> std::io::Result<(String, Vec<String>)> {
-    // инструкции роя на этот ход (короткая блокировка, без вложенностей)
+    // ТОЛЬКО доверенные инструкции: свои + чужие с кворумом 2/2.
+    // Сетевые записи без кворума — карантин, а не системный промпт.
     let rules: Vec<String> = {
         let info = st.info.lock().expect("info lock");
-        info.instructions()
+        let me = info.owner().unwrap_or([0u8; 32]);
+        info.trusted_instructions(&me, 2)
             .iter()
             .map(|r| String::from_utf8_lossy(&r.value).trim().to_string())
             .filter(|s| !s.is_empty())
@@ -1482,9 +1469,10 @@ fn handle(st: &ChatState, method: &str, path: &str, body: String, out: &mut TcpS
             let p2p_took = st.p2p_took.load(Ordering::Relaxed);
             let (info_n, rules_n, quorum_n) = {
                 let info = st.info.lock().expect("info lock");
+                let me = info.owner().unwrap_or([0u8; 32]);
                 (
                     info.len(),
-                    info.instructions().len(),
+                    info.trusted_instructions(&me, 2).len(),
                     info.quorum_rules(2),
                 )
             };
@@ -1656,10 +1644,12 @@ fn main() {
         kv,
     };
     // ИНФОСФЕРА (M2): файл-сиблинг "<dir>.info" переживает рестарт; пустое
-    // хранилище засевается ИНСТРУКЦИЕЙ роя (как учиться и общаться).
+    // хранилище засевается ЛОКАЛЬНОЙ инструкцией (как учиться и общаться).
+    // Подпись — личный ключ узла, а не публичный seed [0;32]: иначе
+    // «официальное правило» мог бы подделать кто угодно.
     let mut st_info = InfoStore::open(Path::new(&dir).with_extension("info"));
     if st_info.is_empty() {
-        let sgn = Ed25519Signer::from_seed(&[0u8; 32]);
+        let sgn = Ed25519Signer::from_seed(&node_seed);
         let ins = String::from(
             "Инструкция роя: учись вежливо на опыте диалогов и поиске в сети; \
              в сомнении говори «не знаю»; указывай источники; не выдумывай факты.",
@@ -1701,7 +1691,7 @@ fn main() {
     });
     // ФОН (M2-1): дообучение по таймеру — поток живёт, пока жив клиент.
     let st_bg = Arc::clone(&st);
-    std::thread::spawn(move || bg_trainer(st_bg, node_seed));
+    std::thread::spawn(move || bg_trainer(st_bg));
     // TRAIN-CPP (M2-1): дообучение РЕАЛЬНОЙ модели head-LoRA по таймеру.
     #[cfg(feature = "llama")]
     if st.train_secs > 0 && st.gguf_path.is_some() {
@@ -1892,7 +1882,7 @@ document.getElementById('st').textContent='ходов: '+pairs.turns+' | обу�
 +' | фон: '+pairs.bg+' тиков (эры самообучения по таймеру)'
 +' | инфосфера: '+pairs.info+' записей'
 +' | web-фид: '+pairs.web+' тем (факты из сети)'
-+' | правил роя: '+pairs.rules+' (кворумных: '+pairs.qrs+')'
++' | правил в контексте: '+pairs.rules+' (кворумных сетевых: '+pairs.qrs+')'
 +' | p2p-обмен: '+pairs.p2p+' принятых записей'
 +' | LoRA от роя: '+pairs.lorap+' чужих адаптеров';});}
 /* системный Bootstrap: реально загрузился? нет — живём на собственной

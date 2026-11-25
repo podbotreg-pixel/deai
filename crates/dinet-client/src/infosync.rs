@@ -12,10 +12,15 @@
 //!   3. чужие аски → InfoBody из своего хранилища (мы держатели,
 //!      кадр подписан нами, авторская подпись внутри payload);
 //!   4. чужие тела → InfoStore.put (id/подпись автора проверяет put
-//!      — подделка не сохранится); ЧУЖУЮ инструкцию печатаем своей
-//!      подписью (признание роя: «не только автор сказал»);
+//!      — подделка не сохранится). Чужую инструкцию НЕ печатаем
+//!      автоматически: кворум — это явное признание, а не побочный
+//!      эффект приёма кадра;
 //!   5. чужие печати → InfoStore.seal (проверка над canon, дедуп);
 //!   6. чужие анонсы → InfoAsk отсутствующих id.
+//!
+//! Приватность: KIND_EXPERIENCE (сырые пары диалога) НЕ покидает узел —
+//! ни анонсом, ни ответом на InfoAsk. В сеть идут только факты и
+//! инструкции; обучение делится DP-дельтой весов, а не текстом.
 //!
 //! Сквозная верификация TOFU: в кадре sender = pubkey автора кадра,
 //!
@@ -25,7 +30,7 @@
 
 use dinet_crypto::{Ed25519Verifier, Signer, Verifier};
 use dinet_node::infosphere::{
-    canon as info_canon, craft_entry, InfoRec, InfoStore, KIND_INSTRUCTION,
+    craft_entry, InfoRec, InfoStore, KIND_EXPERIENCE, KIND_INSTRUCTION,
 };
 use dinet_node::swarm::NodeId;
 use dinet_node::transport::{Transport, CH_INFO};
@@ -54,8 +59,6 @@ pub struct InfoExchangeState {
     shared: HashSet<[u8; 32]>,
     /// чужие id, на которые уже просили тела (не спамим асками).
     asked: HashSet<[u8; 32]>,
-    /// чужие инструкции, которые мы УЖЕ признали (печать выслана).
-    sealed: HashSet<[u8; 32]>,
 }
 
 impl InfoExchangeState {
@@ -63,7 +66,6 @@ impl InfoExchangeState {
         InfoExchangeState {
             shared: HashSet::new(),
             asked: HashSet::new(),
-            sealed: HashSet::new(),
         }
     }
 }
@@ -109,52 +111,17 @@ pub struct InfoSinkReport {
     pub relayed: u32,
     /// ЧУЖИХ фактов/опыта ретранслировано (соседи доносят держимое)
     pub relayed_other: u32,
-    /// со-подписей выслали (признали чужие инструкции)
+    /// со-подписей выслали. Всегда 0: автоматическая печать отключена
+    /// (кворум — только осознанное действие/политика узла).
     pub seals_out: u32,
     /// печатей чужих приняли и проверили
     pub seals_in: u32,
 }
 
-/// Печать ЧУЖОЙ инструкции одним узлом: раз за жизнь записи у клиента.
-/// Работает и если запись только пришла телом, и если она уже лежала
-/// (id content-addressed — тот же id, тот же canon). Печать
-/// подписывается ПОД canon и уходит в сеть; у себя тоже приложение.
-#[allow(clippy::too_many_arguments)]
-fn seal_foreign_instruction(
-    key: &dyn Signer,
-    me_pub: &[u8; 32],
-    me_id: NodeId,
-    info: &mut InfoStore,
-    state: &mut InfoExchangeState,
-    t: &mut dyn Transport,
-    rep: &mut InfoSinkReport,
-    rec: &InfoRec,
-) {
-    if rec.kind != KIND_INSTRUCTION || rec.author == *me_pub {
-        return;
-    }
-    if state.sealed.contains(&rec.info_id) {
-        return;
-    }
-    if state.sealed.len() > MEM_CAP {
-        state.sealed.clear();
-    }
-    let seal = key.sign(&info_canon(rec.kind, rec.ts, &rec.author, &rec.value));
-    let _ = info.seal(&rec.info_id, me_pub, &seal); // печать живёт и у нас
-    state.sealed.insert(rec.info_id);
-    let out = signed_payload_bytes(
-        key,
-        MsgType::InfoSeal,
-        Payload::InfoSeal {
-            info_id: rec.info_id,
-            sealer: *me_pub,
-            seal: seal.to_vec(),
-        },
-    );
-    if let Ok(bytes) = out {
-        t.send(CH_INFO, me_id, None, &bytes);
-        rep.seals_out += 1;
-    }
+/// Можно ли отдавать запись в сеть. Сырые пары диалога — НЕТ:
+/// приватность важнее «общей памяти»; опыт уходит только DP-дельтой.
+fn shareable(rec: &InfoRec) -> bool {
+    rec.kind != KIND_EXPERIENCE
 }
 
 /// Один тик обмена поверх канала CH_INFO.
@@ -179,18 +146,12 @@ pub fn info_exchange_tick(
         }
         match frame.payload {
             Payload::InfoAnnounce { info_id, .. } => {
-                if !info.has(&info_id) {
-                    if !state.asked.contains(&info_id) {
-                        new_ids.push(info_id);
-                    }
-                } else if let Some(r) = info.get(&info_id).cloned() {
-                    // запись уже у нас (например, с прошлого запуска, ещё
-                    // без печати) — признание можно выдать сейчас
-                    seal_foreign_instruction(
-                        key, me_pub, me_id, info, state, t, &mut rep,
-                        &r,
-                    );
+                if !info.has(&info_id) && !state.asked.contains(&info_id) {
+                    new_ids.push(info_id);
                 }
+                // Запись уже у нас — НЕ печатаем автоматически: кворум
+                // должен быть осознанным признанием, иначе любая чужая
+                // инструкция получает «вторую подпись» от честного узла.
             }
             Payload::InfoAsk { ids } => {
                 let mut n = 0u32;
@@ -199,6 +160,9 @@ pub fn info_exchange_tick(
                         break;
                     }
                     let rec = info.get(&id).expect("has проверен").clone();
+                    if !shareable(&rec) {
+                        continue; // сырой опыт не отдаём даже по прямому аску
+                    }
                     let bytes_result = signed_payload_bytes(
                         key,
                         MsgType::InfoBody,
@@ -232,12 +196,6 @@ pub fn info_exchange_tick(
                 if fresh {
                     rep.taken += 1;
                 }
-                // ПРИЗНАНИЕ: чужую инструкцию печатаем своей подписью
-                if let Some(r) = info.get(&info_id).cloned() {
-                    seal_foreign_instruction(
-                        key, me_pub, me_id, info, state, t, &mut rep, &r,
-                    );
-                }
             }
             Payload::InfoSeal { info_id, sealer, seal } => {
                 // печать ПРОВЕРЯЕТСЯ внутри store (canon-подпись, дедуп)
@@ -257,7 +215,9 @@ pub fn info_exchange_tick(
     //   NB: перезаписи не бывает — id = хэш канона; повторы отсюда мимо
     let mine: Vec<InfoRec> = info
         .all()
-        .filter(|r| r.author == *me_pub && !state.shared.contains(&r.info_id))
+        .filter(|r| {
+            r.author == *me_pub && !state.shared.contains(&r.info_id) && shareable(r)
+        })
         .take(PUSH_QUOTA)
         .cloned()
         .collect();
@@ -287,7 +247,7 @@ pub fn info_exchange_tick(
     let mut relayed_n = 0usize; // чужие инструкции: до RELAY_QUOTA
     let mut relayed_any = 0usize; // прочие чужие: до RELAY_MISC_QUOTA
     for r in info.all() {
-        if r.author == *me_pub || state.shared.contains(&r.info_id) {
+        if r.author == *me_pub || state.shared.contains(&r.info_id) || !shareable(r) {
             continue;
         }
         let is_ins = r.kind == KIND_INSTRUCTION;
@@ -446,17 +406,17 @@ mod tests {
         // РЕЛЕЙ сработал: C (нет связи с A) держит факт автора A
         assert!(ic.has(&fact.info_id), "релей чужой записи не доехал до C");
         assert!(ib.has(&fact.info_id));
-        // и опыт B доехал до A (прямой push, сеть двусторонняя)
-        assert!(ia.has(&exp.info_id));
-        // релей чужих фактов/опыта учтён в отчёте B
+        // ПРИВАТНОСТЬ: сырой опыт B не ушёл даже по прямой связи
+        assert!(!ia.has(&exp.info_id), "опыт диалога утёк в сеть");
+        // релей чужих фактов учтён в отчёте B
         assert!(relayed_other_b >= 1, "B не релеил чужое: {relayed_other_b}");
     }
 
-    /// Полная дисциплина обмена двоих клиентов: инфосферы сходятся к
-    /// полным копиям, каждый несёт СВОЮ запись ровно один раз, чужая
-    /// инструкция получает КВОРУМНУЮ печать (quorum 2/2 у обоих).
+    /// Обмен двоих клиентов: инфосферы сходятся, каждый несёт СВОЮ
+    /// запись ровно один раз, но сырой опыт не покидает автора и чужая
+    /// инструкция НЕ получает автоматическую печать.
     #[test]
-    fn bus_exchange_converges_and_dedups() {
+    fn bus_exchange_converges_without_auto_seal_or_experience_leak() {
         let a_key = Ed25519Signer::from_seed(&[11u8; 32]);
         let b_key = Ed25519Signer::from_seed(&[22u8; 32]);
         let mut bus = BusBox::new();
@@ -484,35 +444,62 @@ mod tests {
             pushes_b += rb.pushed;
             seals_out_b += rb.seals_out;
         }
-        assert_eq!(pushes_a, 2, "своё A объявило ровно по разу: {pushes_a}");
+        assert_eq!(pushes_a, 1, "A объявило только инструкцию, без опыта: {pushes_a}");
         assert_eq!(pushes_b, 1, "своё B объявило ровно раз: {pushes_b}");
 
-        // сходимость: у каждой стороны ВСЕ три записи
-        assert_eq!(ia.len(), 3, "у A три записи");
-        assert_eq!(ib.len(), 3, "у B три записи");
-        assert!(ia.has(&fact.info_id) && ib.has(&exp.info_id) && ib.has(&ins.info_id));
+        // сходимость: факт и инструкция у обоих; опыт остался у автора
+        assert_eq!(ia.len(), 3, "у A опыт + инструкция + факт B");
+        assert_eq!(ib.len(), 2, "у B факт + инструкция, без чужого опыта");
+        assert!(ia.has(&fact.info_id) && ib.has(&ins.info_id));
+        assert!(!ib.has(&exp.info_id), "сырой опыт A утёк к B");
 
-        // КВОРУМНАЯ печать инструкции: B печатал чужую инструкцию,
-        // печать вернулась к A → кворум 2/2 у ОБОИХ
-        assert_eq!(seals_out_b, 1, "B единожды признал инструкцию: {seals_out_b}");
-        assert_eq!(ib.quorum_count(&ins.info_id), 2);
-        assert!(ib.quorum_of(&ins.info_id, 2));
-        assert_eq!(ia.quorum_count(&ins.info_id), 2, "печать не долетела до A");
-        assert!(ia.quorum_of(&ins.info_id, 2));
+        // авто-печати нет: кворум остаётся 1/2 у обоих
+        assert_eq!(seals_out_b, 0, "B сам подписал чужую инструкцию");
+        assert_eq!(ib.quorum_count(&ins.info_id), 1);
+        assert_eq!(ia.quorum_count(&ins.info_id), 1);
 
         // повторные тики ничего не добавляют (id = хэш канона)
         for _ in 0..3 {
             let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
             let rb = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
             assert_eq!(rb.taken, 0, "дубликаты отвергнуты");
-            assert_eq!(ib.len(), 3);
+            assert_eq!(ib.len(), 2);
         }
     }
 
-    /// Запись уже была у B с прошлого запуска (БЕЗ со-подписи): правило
-    /// роя всё равно признаётся при получении анонса, печать ходит к автору.
+    /// Сырой опыт не отдаётся даже по ПРЯМОМУ InfoAsk: приватность
+    /// важнее полноты репликации.
     #[test]
-    fn bus_seals_preexisting_instruction() {
+    fn raw_experience_not_served_on_ask() {
+        let a_key = Ed25519Signer::from_seed(&[51u8; 32]);
+        let b_key = Ed25519Signer::from_seed(&[52u8; 32]);
+        let mut bus = BusBox::new();
+        let mut ia = InfoStore::new();
+        let mut ib = InfoStore::new();
+        let exp = craft_entry(&a_key, KIND_EXPERIENCE, 700, b"secret prompt -> secret answer");
+        ia.put(exp.clone());
+        let mut sa = InfoExchangeState::new();
+        let mut sb = InfoExchangeState::new();
+
+        // B знает id и просит тело напрямую
+        let ask = signed_payload_bytes(
+            &b_key,
+            MsgType::InfoAsk,
+            Payload::InfoAsk { ids: vec![exp.info_id] },
+        )
+        .unwrap();
+        bus.send(CH_INFO, 42000, None, &ask);
+        let ra = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+        assert_eq!(ra.answered, 0, "A ответил телом сырого опыта");
+        let _ = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+        assert!(!ib.has(&exp.info_id), "опыт доехал по аску");
+    }
+
+    /// Ручная печать (осознанное признание) принимается и доходит до
+    /// автора; автоматической печати при этом нет.
+    #[test]
+    fn manual_seal_is_accepted_and_reaches_author() {
+        use dinet_node::infosphere::canon as info_canon;
         let a_key = Ed25519Signer::from_seed(&[31u8; 32]);
         let b_key = Ed25519Signer::from_seed(&[32u8; 32]);
         let mut bus = BusBox::new();
@@ -520,8 +507,7 @@ mod tests {
         let mut ib = InfoStore::new();
         let ins = craft_entry(&a_key, KIND_INSTRUCTION, 900, b"royal rule: cite sources");
         ia.put(ins.clone());
-        ib.put(ins.clone()); // у B она есть, но непечатана
-        assert_eq!(ib.quorum_count(&ins.info_id), 1);
+        ib.put(ins.clone());
         let mut sa = InfoExchangeState::new();
         let mut sb = InfoExchangeState::new();
 
@@ -529,8 +515,24 @@ mod tests {
             let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
             let _ = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
         }
-        assert_eq!(ib.quorum_count(&ins.info_id), 2, "B признал уже-имеющуюся");
-        assert_eq!(ia.quorum_count(&ins.info_id), 2, "печать долетела к автору");
+        assert_eq!(ib.quorum_count(&ins.info_id), 1, "B подписал без команды");
+
+        // B осознанно признаёт правило (в v1 — действие пользователя/политики)
+        let sig = b_key.sign(&info_canon(ins.kind, ins.ts, &ins.author, &ins.value));
+        assert!(ib.seal(&ins.info_id, &b_key.pubkey(), &sig));
+        let frame = signed_payload_bytes(
+            &b_key,
+            MsgType::InfoSeal,
+            Payload::InfoSeal {
+                info_id: ins.info_id,
+                sealer: b_key.pubkey(),
+                seal: sig.to_vec(),
+            },
+        )
+        .unwrap();
+        bus.send(CH_INFO, 42000, None, &frame);
+        let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+        assert_eq!(ia.quorum_count(&ins.info_id), 2, "печать не долетела к автору");
     }
 
     /// Подделка кадра отвергается: мутация одного байта ломает подпись.

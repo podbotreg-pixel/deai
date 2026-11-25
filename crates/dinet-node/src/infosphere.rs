@@ -31,6 +31,19 @@ pub const KIND_EXPERIENCE: u8 = 1; // единица опыта (диалог/ф
 pub const KIND_FACT: u8 = 2; // общее знание (извлечённое, проверяемое)
 pub const KIND_INSTRUCTION: u8 = 3; // инструкция роя: как учиться/общаться
 
+/// Кепка ЧУЖИХ инструкций: правила не должны расти безгранично (DoS
+/// диска/памяти). Свои инструкции автор держит всегда.
+pub const INSTRUCTION_CAP: usize = 256;
+
+/// Публичный ключ старого сид-автора `[0u8; 32]`: приватный ключ
+/// известен всем, поэтому его «правила» доверять нельзя. Публичный
+/// ключ не равен нулям — это валидная точка Ed25519; вычисляем один раз.
+fn compromised_seed_author() -> [u8; 32] {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    *KEY.get_or_init(|| dinet_crypto::Ed25519Signer::from_seed(&[0u8; 32]).pubkey())
+}
+
 /// Канон записи: [kind][ts LE][author 32][value].
 pub fn canon(kind: u8, ts: u32, author: &[u8; 32], value: &[u8]) -> Vec<u8> {
     let mut c = Vec::with_capacity(1 + 4 + 32 + value.len());
@@ -71,11 +84,11 @@ pub struct InfoSeal {
 /// (опция) — лог [len][rec] коротких записей, дружит с переоткрытием.
 ///
 /// ВЫБОРочные ДЕРЖАТЕЛИ (v1): узел не «зеркалит» всю инфосферу до
-/// бесконечности. Чужие записи фактов/опыта сверх кепки вида ОТКЛО-
-/// НЯЮТСЯ (правда никогда не бывает полной копией у одного узла —
-/// пока другие держатели есть). ИНСТРУКЦИИ не капируются: правила
-/// роя обязаны знать все. Автор ВСЕГДА держит свои записи (иначе
-/// некому отвечать на аск о них).
+/// бесконечности. Чужие записи фактов/опыта/инструкций сверх кепки вида
+/// ОТКЛОНЯЮТСЯ (правда никогда не бывает полной копией у одного узла —
+/// пока другие держатели есть). Свои записи автор держит всегда.
+/// Инструкции тоже капируются: иначе один узел может забить диск
+/// «правилами» и раздуть контекст модели.
 pub struct InfoStore {
     path: Option<std::path::PathBuf>,
     recs: std::collections::BTreeMap<[u8; 32], InfoRec>,
@@ -91,13 +104,18 @@ impl InfoStore {
             path: None,
             recs: std::collections::BTreeMap::new(),
             owner: None,
-            caps: [400, 800, usize::MAX],
+            caps: [400, 800, INSTRUCTION_CAP],
         }
     }
 
     /// Кто «я» в этом хранилище (свои записи держим всегда).
     pub fn set_owner(&mut self, pubkey: [u8; 32]) {
         self.owner = Some(pubkey);
+    }
+
+    /// Публичный ключ владельца хранилища (если задан).
+    pub fn owner(&self) -> Option<[u8; 32]> {
+        self.owner
     }
 
     /// Кепка данного вида записей (для тестов можно ужать).
@@ -115,7 +133,7 @@ fn cap_index(kind: u8) -> usize {
     match kind {
         KIND_EXPERIENCE => 0,
         KIND_FACT => 1,
-        _ => 2, // инструкции — не кепируем
+        _ => 2, // инструкции — отдельная кепка (INSTRUCTION_CAP)
     }
 }
 
@@ -126,7 +144,7 @@ impl InfoStore {
             path: Some(path.clone()),
             recs: std::collections::BTreeMap::new(),
             owner: None,
-            caps: [400, 800, usize::MAX],
+            caps: [400, 800, INSTRUCTION_CAP],
         };
         if let Ok(raw) = std::fs::read(&path) {
             let mut pos = 0usize;
@@ -241,11 +259,29 @@ impl InfoStore {
         self.recs.values()
     }
 
-    /// Инструкции роя (kind = INSTRUCTION) — «как учиться/общаться».
+    /// Все инструкции роя (kind = INSTRUCTION), включая карантинные.
     pub fn instructions(&self) -> Vec<&InfoRec> {
         self.recs
             .values()
             .filter(|r| r.kind == KIND_INSTRUCTION)
+            .collect()
+    }
+
+    /// Инструкции, которым можно ДОВЕРЯТЬ в контексте модели:
+    /// - свои (локальный выбор пользователя) — всегда;
+    /// - чужие — только с кворумом `need` подписей и не от нулевого
+    ///   ключа (старый сид-автор скомпрометирован по построению).
+    ///
+    /// Само наличие записи в инфосфере ещё не делает её правилом:
+    /// сетевые инструкции без кворума остаются в карантине.
+    pub fn trusted_instructions(&self, me: &[u8; 32], need: usize) -> Vec<&InfoRec> {
+        self.recs
+            .values()
+            .filter(|r| {
+                r.kind == KIND_INSTRUCTION
+                    && r.author != compromised_seed_author()
+                    && (r.author == *me || self.quorum_of(&r.info_id, need))
+            })
             .collect()
     }
 
@@ -636,6 +672,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// В контекст модели идут только СВОИ инструкции или чужие с
+    /// кворумом; записи без кворума и подписи нулевого ключа — карантин.
+    #[test]
+    fn trusted_instructions_require_own_or_quorum() {
+        let me = Ed25519Signer::from_seed(&[71u8; 32]);
+        let a = Ed25519Signer::from_seed(&[72u8; 32]);
+        let b = Ed25519Signer::from_seed(&[73u8; 32]);
+        let mut s = InfoStore::new();
+        s.set_owner(me.pubkey());
+
+        let own = craft_entry(&me, KIND_INSTRUCTION, 1, b"local rule");
+        let foreign = craft_entry(&a, KIND_INSTRUCTION, 2, b"unsealed foreign rule");
+        let sealed = craft_entry(&a, KIND_INSTRUCTION, 3, b"foreign rule with quorum");
+        let zero = craft_entry(
+            &Ed25519Signer::from_seed(&[0u8; 32]),
+            KIND_INSTRUCTION,
+            4,
+            b"compromised seed author",
+        );
+        for r in [&own, &foreign, &sealed, &zero] {
+            assert!(s.put(r.clone()));
+        }
+
+        let trusted = s.trusted_instructions(&me.pubkey(), 2);
+        assert_eq!(trusted.len(), 1, "без кворума доверять нечему: {trusted:?}");
+        assert_eq!(trusted[0].info_id, own.info_id, "своя инструкция потерялась");
+
+        let cs = canon(sealed.kind, sealed.ts, &sealed.author, &sealed.value);
+        assert!(s.seal(&sealed.info_id, &b.pubkey(), &b.sign(&cs)));
+        let trusted = s.trusted_instructions(&me.pubkey(), 2);
+        assert_eq!(trusted.len(), 2, "кворумная инструкция не признана");
+        assert!(trusted.iter().any(|r| r.info_id == sealed.info_id));
+
+        // кворум не лечит скомпрометированный нулевой ключ
+        let cz = canon(zero.kind, zero.ts, &zero.author, &zero.value);
+        assert!(s.seal(&zero.info_id, &b.pubkey(), &b.sign(&cz)));
+        assert!(
+            !s.trusted_instructions(&me.pubkey(), 2)
+                .iter()
+                .any(|r| r.info_id == zero.info_id),
+            "инструкция нулевого автора попала в контекст"
+        );
+    }
+
     /// Выборочные держатели (v1): свои записи — всегда; инструкции —
     /// всегда; чужие факты/опыт — только пока не исчерпана кепка вида.
     /// Уже-хранящиеся записи кепку не волнует (дубли идут мимо).
@@ -659,12 +739,16 @@ mod tests {
         assert!(s.put(own), "автор обязан держать свои записи");
         assert_eq!(s.count_kind(KIND_FACT), 3);
 
-        // инструкции не кепируются вообще
-        for n in 10..16 {
-            let ins = craft_entry(&a, KIND_INSTRUCTION, n, format!("royal rule {n}").as_bytes());
-            assert!(s.put(ins), "инструкция отброшена — правила обязаны знать все");
-        }
-        assert_eq!(s.count_kind(KIND_INSTRUCTION), 6);
+        // инструкции тоже кепируются (DoS), но свои — всегда
+        s.set_cap(KIND_INSTRUCTION, 2);
+        let i = |n: u32| craft_entry(&a, KIND_INSTRUCTION, n, format!("royal rule {n}").as_bytes());
+        assert!(s.put(i(10)));
+        assert!(s.put(i(11)));
+        assert!(!s.put(i(12)), "чужая инструкция сверх кепки принята");
+        assert_eq!(s.count_kind(KIND_INSTRUCTION), 2);
+        let own_ins = craft_entry(&b, KIND_INSTRUCTION, 13, b"my own rule");
+        assert!(s.put(own_ins), "своя инструкция должна держаться всегда");
+        assert_eq!(s.count_kind(KIND_INSTRUCTION), 3);
 
         // уже-хранящиеся кепку не волнует: дубликат чужого факта 1
         // (принятого раньше кепки) не «новая» запись — put false
