@@ -351,7 +351,7 @@ impl RegistryLog {
         if path.exists() {
             let raw = std::fs::read(path).map_err(|e| format!("реестр-файл: {e}"))?;
             for rec in read_records(&raw)? {
-                log.check_and_push(&rec)
+                log.push_verified(rec)
                     .map_err(|e| format!("реестр {} повреждён: {e}", path.display()))?;
             }
         } else if let Some(parent) = path.parent() {
@@ -381,6 +381,10 @@ impl RegistryLog {
     /// Проверить запись+печати и ДОПИСАТЬ в хвост. Ошибки:
     /// seq не продолжил цепочку; parent ≠ head (форк/откат); брак подписи;
     /// кворум не добран; checkpoint_id уже в реестре.
+    ///
+    /// Порядок важен: СНАЧАЛА durable-запись (fsync), ПОТОМ принятие в
+    /// память. Иначе рестарт после «успешного» append теряет запись:
+    /// память опередила диск.
     pub fn append(&mut self, rec: Accepted) -> Result<(), String> {
         if self.accepted.iter().any(|a| a.entry.checkpoint_id == rec.entry.checkpoint_id) {
             return Err(format!(
@@ -388,11 +392,14 @@ impl RegistryLog {
                 &rec.entry.checkpoint_id[..4]
             ));
         }
-        self.check_and_push(&rec)?;
-        self.persist(&rec)
+        self.validate(&rec)?;
+        self.persist(&rec)?;
+        self.accepted.push(rec);
+        Ok(())
     }
 
-    fn check_and_push(&mut self, rec: &Accepted) -> Result<(), String> {
+    /// Проверка без изменения состояния (общая для open и append).
+    fn validate(&self, rec: &Accepted) -> Result<(), String> {
         let e = &rec.entry;
         // 1) цепочка: seq строго вперёд, parent строго от head
         let (want_seq, want_parent) = match self.accepted.last() {
@@ -427,20 +434,37 @@ impl RegistryLog {
         if seen.len() < self.notary_min {
             return Err(format!("кворум: {}/{}", seen.len(), self.notary_min));
         }
-        self.accepted.push(rec.clone());
         Ok(())
     }
 
+    /// Проверить и принять уже находящуюся на диске запись (open).
+    fn push_verified(&mut self, rec: Accepted) -> Result<(), String> {
+        self.validate(&rec)?;
+        self.accepted.push(rec);
+        Ok(())
+    }
+
+    /// Дописать запись в хвост и ДОЖДАТЬСЯ фиксации на диске (`sync_data`).
+    /// При ошибке — откатить файл к прежней длине, чтобы полузапись не
+    /// выглядела как принятая: память и файл остаются согласованными.
     fn persist(&self, rec: &Accepted) -> Result<(), String> {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
             .map_err(|e| format!("реестр-открытие: {e}"))?;
-        for rb in write_records(std::slice::from_ref(rec)) {
-            f.write_all(&rb).map_err(|e| format!("реестр-запись: {e}"))?;
+        let before = f.metadata().map_err(|e| format!("реестр-metadata: {e}"))?.len();
+        let bytes: Vec<u8> = write_records(std::slice::from_ref(rec)).concat();
+        let written = f
+            .write_all(&bytes)
+            .and_then(|_| f.flush())
+            .and_then(|_| f.sync_data());
+        if let Err(e) = written {
+            let _ = f.set_len(before);
+            let _ = f.sync_data();
+            return Err(format!("реестр-запись: {e}"));
         }
-        let _ = f.flush();
         Ok(())
     }
 }
@@ -645,6 +669,50 @@ mod tests {
             .map(|s| Seal { pubkey: s.pubkey(), sig: Signer::sign(s, b"foreign-canon") })
             .collect();
         assert!(log.append(Accepted { entry: e0, seals: bad }).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_persist_does_not_advance_memory() {
+        let dir = tmp("persist-fail");
+        let path = dir.join("reg.dlog");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut log = RegistryLog::open(&path, 2).expect("открытие");
+        let (m1, _) = DeltaManifest::pack(&delta_bytes(21), 4096);
+        let (m2, _) = DeltaManifest::pack(&delta_bytes(22), 4096);
+        let ns = notaries(2);
+
+        let e0 = entry(0, GENESIS, &m1);
+        let s0: Vec<Seal> = ns.iter().map(|s| seal(s, &e0.encode())).collect();
+        log.append(Accepted { entry: e0, seals: s0 }).expect("первая запись");
+        let head0 = log.head().expect("head").entry.checkpoint_id;
+
+        // тот же принятый лог, но persist смотрит в КАТАЛОГ → запись падает
+        let bad_path = dir.join("not-a-file");
+        std::fs::create_dir(&bad_path).expect("каталог вместо файла");
+        let mut broken = RegistryLog {
+            accepted: log.entries().to_vec(),
+            notary_min: 2,
+            path: bad_path,
+        };
+        let e1 = entry(1, head0, &m2);
+        let s1: Vec<Seal> = ns.iter().map(|s| seal(s, &e1.encode())).collect();
+        let err = broken
+            .append(Accepted { entry: e1, seals: s1 })
+            .expect_err("запись в каталог прошла");
+        assert!(err.contains("реестр"), "ошибка без контекста: {err}");
+        assert_eq!(broken.len(), 1, "память приняла несохранённую запись");
+        assert_eq!(broken.head().expect("head").entry.checkpoint_id, head0);
+
+        // «починили диск»: тот же лог дописывает запись уже в настоящий файл
+        broken.path = path.clone();
+        let e1 = entry(1, head0, &m2);
+        let s1: Vec<Seal> = ns.iter().map(|s| seal(s, &e1.encode())).collect();
+        broken.append(Accepted { entry: e1, seals: s1 }).expect("повтор после сбоя");
+        drop(broken);
+
+        let reopened = RegistryLog::open(&path, 2).expect("повторное открытие");
+        assert_eq!(reopened.len(), 2, "на диске не обе записи");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
