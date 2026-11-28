@@ -95,14 +95,24 @@ class Core:
     def watermark_ok(self) -> bool:
         return bool(self.lib.dinet_watermark_ok())
 
+    def snapshot(self):
+        """Один снимок для UI: stats, рой, знак, пиры (вызывать в фоне)."""
+        return (
+            "ok",
+            self.stats(),
+            self.swarm_stats(),
+            self.watermark_ok(),
+            [p for p in self.peers().splitlines() if p.strip()],
+        )
+
     def abi(self) -> int:
         return int(self.lib.dinet_abi_version())
 
 
 class Worker(QObject):
-    """Сетевые вызовы (probe/net — секунды) в отдельном потоке, UI не висит."""
+    """Вызов ядра (turn/teach/probe/net/snapshot) в отдельном потоке."""
 
-    done = pyqtSignal(str)
+    done = pyqtSignal(object)
 
     def __init__(self, fn):
         super().__init__()
@@ -122,6 +132,9 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("DI-NET — децентрализованный чат")
         self.resize(900, 700)
         self._threads = []
+        self._refreshing = False
+        self._turn_pending = False
+        self._teach_pending = False
 
         tabs = QTabWidget()
         tabs.addTab(self._chat_tab(), "Чат")
@@ -217,39 +230,71 @@ class MainWindow(QMainWindow):
         text = self.prompt.text().strip()
         if not text:
             return
+        if self._turn_pending:
+            self.log("система: предыдущий ход ещё выполняется")
+            return
+        self._turn_pending = True
         self.log(f"ты: {text}")
-        self.log(f"рой: {self.core.turn(text)}")
         self.prompt.clear()
+        self._start(lambda: self.core.turn(text), self._on_turn)
+
+    def _on_turn(self, reply):
+        self._turn_pending = False
+        self.log(f"рой: {reply}")
         self.refresh()
 
     def teach(self):
         p, a = self.pair_p.text().strip(), self.pair_a.text().strip()
         if not p or not a:
             return
+        if self._teach_pending:
+            self.log("система: предыдущая пара ещё записывается")
+            return
+        self._teach_pending = True
         self.log(f"учитель: {p} → {a}")
-        self.log(f"система: {self.core.teach(p, a)}")
+        self._start(lambda: self.core.teach(p, a), self._on_teach)
+
+    def _on_teach(self, note):
+        self._teach_pending = False
+        self.log(f"система: {note}")
         self.pair_p.clear()
         self.pair_a.clear()
         self.refresh()
 
     def add_peer(self):
         addr = self.peer_input.text().strip()
-        if addr and self.core.add_peer(addr):
-            self.peer_input.clear()
-        self.refresh()
+        if not addr:
+            return
 
-    def background(self, fn, tag: str):
-        """Долгий вызов в QThread: сразу пишем «...», итог — сигналом."""
-        self.action_label.setText(f"{tag}: выполняется…")
+        def done(ok):
+            if ok:
+                self.peer_input.clear()
+            self.refresh()
+
+        self._start(lambda: self.core.add_peer(addr), done)
+
+    def _start(self, fn, on_done):
+        """Выполнить вызов ядра в QThread; on_done — в UI-потоке.
+
+        Ядро защищено глобальным mutex'ом, поэтому ЛЮБОЙ вызов может
+        ждать сетевую операцию; в UI-потоке его быть не должно.
+        """
+        # подчистить завершённые пары поток/воркер
+        self._threads = [(t, w) for (t, w) in self._threads if t.isRunning()]
         thread = QThread(self)
         worker = Worker(fn)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.done.connect(self._on_background_done)
+        worker.done.connect(on_done)
         worker.done.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
         self._threads.append((thread, worker))
         thread.start()
+
+    def background(self, fn, tag: str):
+        """Долгий вызов в QThread: сразу пишем «...», итог — сигналом."""
+        self.action_label.setText(f"{tag}: выполняется…")
+        self._start(fn, self._on_background_done)
 
     def _on_background_done(self, text: str):
         self.action_label.setText(text)
@@ -257,14 +302,29 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def refresh(self):
-        self.stats_label.setText(self.core.stats())
-        self.swarm_label.setText(self.core.swarm_stats())
+        """Снимок ядра — в фоне; UI обновляется сигналом (без фризов)."""
+        if self._refreshing:
+            return
+        self._refreshing = True
+        self._start(self.core.snapshot, self._on_snapshot)
+
+    def _on_snapshot(self, snap):
+        self._refreshing = False
+        if not (isinstance(snap, tuple) and len(snap) == 5 and snap[0] == "ok"):
+            self.stats_label.setText(f"статистика недоступна: {snap}")
+            return
+        _, stats, swarm, wm, peers = snap
+        self.stats_label.setText(stats)
+        self.swarm_label.setText(swarm)
         self.wm_label.setText(
-            "водяной знак: подтверждён" if self.core.watermark_ok() else "водяной знак: нет (ждёт эру)"
+            "водяной знак: подтверждён" if wm else "водяной знак: нет (ждёт эру)"
         )
-        peers = [p for p in self.core.peers().splitlines() if p.strip()]
         self.peer_list.clear()
         self.peer_list.addItems(peers)
+
+    def refresh_now(self):
+        """Синхронный снимок — только для автодемо/скриншота (нет сети)."""
+        self._on_snapshot(self.core.snapshot())
 
 
 def default_lib() -> str:
@@ -306,7 +366,7 @@ def main():
                 core.teach("ай би ви ги", "ди")
             window.log(f"ты: ай би ви ги")
             window.log(f"рой: {core.turn('ай би ви ги')}")
-            window.refresh()
+            window.refresh_now()
             app.processEvents()
             base = Path(shot)
             window.grab().save(str(base))
