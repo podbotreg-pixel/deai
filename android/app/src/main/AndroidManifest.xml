@@ -9,6 +9,8 @@
 
     <application
         android:label="DI-NET"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
             android:name=".MainActivity"
@@ -18,15 +20,8 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Скриптовое управление живых проверок: adb am start -d "dinet://cmd/…" -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:scheme="dinet"
-                    android:host="cmd" />
-            </intent-filter>
+            <!-- dinet://cmd/* — только debug-сборка (src/debug/AndroidManifest.xml):
+                 release не принимает скриптовое управление. -->
         </activity>
     </application>
 

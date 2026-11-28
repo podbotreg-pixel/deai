@@ -116,8 +116,18 @@ class MainActivity : ComponentActivity() {
         exec.execute(f)
     }
 
+    /** Debug-сборка? Deep-link `dinet://cmd/…` — только для живых проверок. */
+    private val debuggable: Boolean
+        get() = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
     private fun handleUri(uri: Uri?) {
         if (uri == null) return
+        if (!debuggable) {
+            // exported-activity может получить explicit intent и без
+            // intent-filter: в release скриптовое управление запрещено.
+            android.util.Log.w("dinet-uri", "deep-link отклонён: release-сборка")
+            return
+        }
         android.util.Log.i("dinet-uri", "deep-link: $uri; path=${uri.path} segs=${uri.pathSegments}")
         when (uri.pathSegments.firstOrNull()) {
             "bg" -> {

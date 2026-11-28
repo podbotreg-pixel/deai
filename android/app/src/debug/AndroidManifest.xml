@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Debug-манифест: скриптовое управление `dinet://cmd/*` доступно ТОЛЬКО
+  в debug-сборке (живые проверки через adb). Release-сборка не объявляет
+  этот intent-filter; MainActivity дополнительно проверяет FLAG_DEBUGGABLE,
+  потому что exported-activity может получить explicit intent и без фильтра.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="dinet"
+                    android:host="cmd" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>
