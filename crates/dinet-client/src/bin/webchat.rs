@@ -152,7 +152,21 @@ fn form_decode(s: &str) -> String {
 // Мини-HTTP
 // ---------------------------------------------------------------------------
 
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+/// Максимальное тело запроса webchat: чат-ход/пара — килобайты,
+/// мегабайт с запасом; всё большее — отказ до выделения памяти.
+const MAX_HTTP_BODY: usize = 1024 * 1024;
+
+/// Разобранный запрос мини-HTTP: метод, путь, тело и заголовки,
+/// нужные анти-DNS-rebinding/анти-CSRF проверкам.
+struct HttpRequest {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+    origin: Option<String>,
+    host: Option<String>,
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut head = Vec::with_capacity(1024);
     let mut buf = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -173,16 +187,26 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
     let path_full = parts.next()?.to_string();
     let path = path_full.split('?').next().unwrap_or("").to_string();
     let mut content_len = 0usize;
+    let mut origin = None;
+    let mut host = None;
     for l in lines {
-        if let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+        let low = l.to_ascii_lowercase();
+        if let Some(v) = low.strip_prefix("content-length:") {
             content_len = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = low.strip_prefix("origin:") {
+            origin = Some(v.trim().to_string());
+        } else if let Some(v) = low.strip_prefix("host:") {
+            host = Some(v.trim().to_string());
         }
+    }
+    if content_len > MAX_HTTP_BODY {
+        return None; // не выделяем гигабайты по чужому заголовку
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         stream.read_exact(&mut body).ok()?;
     }
-    Some((method, path, body))
+    Some(HttpRequest { method, path, body, origin, host })
 }
 
 /// Бинарный ответ (шрифты/CSS из системных каталогов).
@@ -1321,7 +1345,46 @@ fn turn_model(
     g.turn_with(&mut w, user, now_ts(), on)
 }
 
-fn handle(st: &ChatState, method: &str, path: &str, body: String, out: &mut TcpStream) {
+/// Host локальный? (защита от DNS-rebinding; без Host — HTTP/1.0, пускаем)
+fn host_is_local(host: Option<&str>) -> bool {
+    match host {
+        None => true,
+        Some(h) => matches!(h.split(':').next().unwrap_or(""), "127.0.0.1" | "localhost"),
+    }
+}
+
+/// Origin локальный? (анти-CSRF; без Origin — curl/скрипт, пускаем)
+fn origin_is_local(origin: Option<&str>) -> bool {
+    match origin {
+        None => true,
+        Some(o) => {
+            o == "http://127.0.0.1"
+                || o == "http://localhost"
+                || o.starts_with("http://127.0.0.1:")
+                || o.starts_with("http://localhost:")
+        }
+    }
+}
+
+fn handle(
+    st: &ChatState,
+    method: &str,
+    path: &str,
+    body: String,
+    origin: Option<&str>,
+    host: Option<&str>,
+    out: &mut TcpStream,
+) {
+    // Анти-DNS-rebinding: Host обязан быть локальным.
+    if !host_is_local(host) {
+        respond(out, "403 Forbidden", "text/plain", "webchat слушает только localhost");
+        return;
+    }
+    // Анти-CSRF: браузерный POST с чужого Origin не принимаем.
+    if method == "POST" && !origin_is_local(origin) {
+        respond(out, "403 Forbidden", "text/plain", "чужой Origin");
+        return;
+    }
     // локальные стат-ассеты: GET /bs/<файл> (system libjs-bootstrap)
     if method == "GET" {
         if let Some(rel) = path.strip_prefix("/bs/") {
@@ -1419,10 +1482,26 @@ fn handle(st: &ChatState, method: &str, path: &str, body: String, out: &mut TcpS
             // СЕТЕВЫЕ правила: инструкции роя из инфосферы (снимок на
             // вызов); рядом — со-подписи (автор + печати узлов).
             let info = st.info.lock().expect("info lock");
+            let me = info.owner().unwrap_or([0u8; 32]);
+            let trusted: Vec<[u8; 32]> = info
+                .trusted_instructions(&me, 2)
+                .iter()
+                .map(|r| r.info_id)
+                .collect();
             let mut lines = String::new();
             for r in info.instructions() {
                 let text = String::from_utf8_lossy(&r.value);
-                let line = format!("{} [подписей: {}]", text, info.quorum_count(&r.info_id));
+                let state = if trusted.contains(&r.info_id) {
+                    "в контексте"
+                } else {
+                    "карантин"
+                };
+                let line = format!(
+                    "{} [подписей: {}; {}]",
+                    text,
+                    info.quorum_count(&r.info_id),
+                    state
+                );
                 lines.push_str(&pct_encode(&line));
                 lines.push('\n');
             }
@@ -1794,8 +1873,16 @@ fn main() {
         let st = Arc::clone(&st);
         let _ = std::thread::spawn(move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            if let Some((method, path, body)) = read_request(&mut stream) {
-                handle(&st, &method, &path, String::from_utf8_lossy(&body).into_owned(), &mut stream);
+            if let Some(req) = read_request(&mut stream) {
+                handle(
+                    &st,
+                    &req.method,
+                    &req.path,
+                    String::from_utf8_lossy(&req.body).into_owned(),
+                    req.origin.as_deref(),
+                    req.host.as_deref(),
+                    &mut stream,
+                );
             }
             let _ = stream.flush();
         });
@@ -1923,6 +2010,21 @@ mod tests {
         assert_eq!(ans, "ок");
         assert_eq!(inner.seen[0], "правило роя: в сомнении говори «не знаю»");
         assert!(inner.seen.contains(&"факт памяти".to_string()), "память потерялась");
+    }
+
+    #[test]
+    fn webchat_rejects_foreign_host_and_origin() {
+        assert!(host_is_local(None));
+        assert!(host_is_local(Some("127.0.0.1:8080")));
+        assert!(host_is_local(Some("localhost:8080")));
+        assert!(!host_is_local(Some("evil.example:8080")));
+        assert!(!host_is_local(Some("127.0.0.1.evil.example")));
+
+        assert!(origin_is_local(None));
+        assert!(origin_is_local(Some("http://127.0.0.1:8080")));
+        assert!(origin_is_local(Some("http://localhost:8080")));
+        assert!(!origin_is_local(Some("https://evil.example")));
+        assert!(!origin_is_local(Some("http://127.0.0.1.evil.example")));
     }
 
     #[test]
