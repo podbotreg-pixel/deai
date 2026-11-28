@@ -51,6 +51,13 @@ use libp2p::{identity, noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+/// Максимальный размер одного gossip-кадра. Протокол допускает кадры до
+/// 24 МБ (`UPD_SHARE`), но отправлять их одним сообщением нельзя: это
+/// удар по памяти и лимитам libp2p. 8 МБ покрывают манифест блоба
+/// (20 МБ / 8 КБ ≈ 82 КБ), `RegOffer` и `BlobHave`; всё крупнее обязано
+/// идти кусками (BlobChunk / LoRA-релей).
+pub const MAX_GOSSIP_FRAME: usize = 8 * 1024 * 1024;
+
 /// Срок жизни конфига gossipsub: mesh 1..=10 (маленькие рои должны graft-ить
 /// быстро и не выкидывать пары).
 fn gossip_config() -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
@@ -62,6 +69,8 @@ fn gossip_config() -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
         .gossip_lazy(3)
         .history_length(128)
         .history_gossip(64)
+        // Без этого gossipsub молча режет всё >64 КиБ (default).
+        .max_transmit_size(MAX_GOSSIP_FRAME)
         .build()
 }
 
@@ -196,7 +205,21 @@ pub async fn spawn_node(seed: [u8; 32]) -> Result<NodeHandle, String> {
                         let _ = swarm.dial(a);
                     }
                     Some(Cmd::Publish(bytes)) => {
-                        let _ = swarm.behaviour_mut().gossip.publish(topic.hash(), bytes);
+                        if bytes.len() > MAX_GOSSIP_FRAME {
+                            eprintln!(
+                                "[p2p] publish: кадр {} Б > лимита {} Б — нужна нарезка",
+                                bytes.len(),
+                                MAX_GOSSIP_FRAME
+                            );
+                            continue;
+                        }
+                        match swarm.behaviour_mut().gossip.publish(topic.hash(), bytes) {
+                            Ok(_) => {}
+                            // нет подписчиков/повтор — штатные ситуации
+                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
+                            | Err(gossipsub::PublishError::Duplicate) => {}
+                            Err(e) => eprintln!("[p2p] publish не удался: {e:?}"),
+                        }
                     }
                 },
                 ev = swarm.select_next_some() => match ev {
@@ -1513,8 +1536,21 @@ fn gossip_node_thread(
                         let _ = swarm.dial(a);
                     }
                     BridgeCmd::Publish { ch, to, bytes } => {
+                        if bytes.len() > MAX_GOSSIP_FRAME {
+                            eprintln!(
+                                "[p2p] publish ch={ch}: кадр {} Б > лимита {} Б — нужна нарезка",
+                                bytes.len(),
+                                MAX_GOSSIP_FRAME
+                            );
+                            continue;
+                        }
                         let t = gossipsub::IdentTopic::new(topic_name(ch, to));
-                        let _ = swarm.behaviour_mut().gossip.publish(t.hash(), bytes);
+                        match swarm.behaviour_mut().gossip.publish(t.hash(), bytes) {
+                            Ok(_) => {}
+                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
+                            | Err(gossipsub::PublishError::Duplicate) => {}
+                            Err(e) => eprintln!("[p2p] publish ch={ch}: {e:?}"),
+                        }
                     }
                 }
             }
@@ -1614,6 +1650,19 @@ mod tests {
     /// Параллельный запуск ломает roster/Hello волну соседнего теста —
     /// сериализуем, как в dinet-android.
     static NET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Лимит gossipsub должен вмещать манифест 20-МБ блоба и RegOffer,
+    /// а не молча резать их на дефолтных 64 КиБ.
+    #[test]
+    fn gossip_limit_covers_large_protocol_frames() {
+        let cfg = gossip_config().expect("gossip config");
+        assert_eq!(cfg.max_transmit_size(), MAX_GOSSIP_FRAME);
+        assert!(
+            cfg.max_transmit_size() >= 5 * 1024 * 1024,
+            "лимит {} меньше манифеста/RegOffer",
+            cfg.max_transmit_size()
+        );
+    }
 
     /// РЕАЛЬНЫЙ сетевой тест: 3 узла TCP+Noise+Yamux+gossipsub, полный меш,
     /// каждый получает КАЖДЫЙ подписанный кадр каждого и проверяет ed25519.
