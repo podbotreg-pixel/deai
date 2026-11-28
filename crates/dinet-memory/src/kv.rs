@@ -25,6 +25,21 @@ use dinet_crypto::crc32;
 const HEADER: &[u8; 6] = b"DIKV1\n";
 const FLAG_TOMB: u8 = 1;
 
+/// KV хранит личный seed узла и память диалогов: файл — только владельцу.
+/// На Unix выставляем 0600; на прочих платформах права даёт ОС/песочница.
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o600);
+    std::fs::set_permissions(path, perms)
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     val_off: u64,
@@ -124,7 +139,12 @@ impl KvStore {
                 .open(path)?;
             f.write_all(HEADER)?;
             f.sync_all()?;
+            restrict_permissions(path)?;
         }
+        // Старые установки могли создать файл с umask 0644 — закрываем
+        // доступ другим при любом открытии (best-effort: чужая ФС может
+        // не поддерживать Unix-права).
+        let _ = restrict_permissions(path);
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
@@ -209,6 +229,8 @@ impl KvStore {
                 .create(true)
                 .truncate(true)
                 .open(&tmp)?;
+            // tmp переименуется в основной файл — права должны быть 0600
+            restrict_permissions(&tmp)?;
             tmpf.write_all(HEADER)?;
             let mut new_index = BTreeMap::new();
             let mut tail = HEADER.len() as u64;
@@ -367,6 +389,31 @@ mod tests {
         assert_eq!(kv.scan("a:"), vec!["a:1".to_string(), "a:9".to_string()]);
         assert_eq!(kv.scan("c:"), vec!["c:0".to_string()]);
         assert!(kv.scan("z:").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seed узла и память диалогов не должны быть доступны другим
+    /// локальным пользователям: файл 0600, включая после compact и для
+    /// старых установок с umask-правами.
+    #[cfg(unix)]
+    #[test]
+    fn kv_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("perm");
+        let path = dir.join("kv.dlog");
+        let mut kv = KvStore::open(&path).unwrap();
+        kv.put("node:seed", &[7u8; 32]).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600, "seed-файл доступен другим: {:o}", mode(&path));
+
+        kv.compact().unwrap();
+        assert_eq!(mode(&path), 0o600, "compact вернул umask-права: {:o}", mode(&path));
+
+        // старая установка: файл 0644 → открытие закрывает доступ
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(kv);
+        let _kv = KvStore::open(&path).unwrap();
+        assert_eq!(mode(&path), 0o600, "старые права не мигрированы: {:o}", mode(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 }
