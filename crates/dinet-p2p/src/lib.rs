@@ -1013,11 +1013,16 @@ pub mod swarm_net {
     /// Ход СМОТРИТЕЛЯ роя (долгоживущий узел, M3): вечный цикл «волна →
     /// эра». Состав перечитывается волной ПЕРЕД каждой эрой — внешние
     /// клиенты (телефон) входят в любой момент, ушедшие выпадают.
-    /// Минёр — id 0: счётчик эр у него (persist в era_path, если задан —
-    /// переживает рестарт смотрителя); прочие ждут приглашения.
+    /// Минёр задаётся флагом `is_miner`: счётчик эр у него (persist в
+    /// era_path, если задан — переживает рестарт смотрителя); прочие ждут
+    /// приглашения. `node_seed` — ЛИЧНЫЙ ключ подписи узла (не `[id;32]`:
+    /// такой ключ известен всем и позволял бы подделать кадры смотрителя).
     /// `max_eras` > 0 ограничивает сессию (тест); 0 — бесконечно (бинарник).
+    #[allow(clippy::too_many_arguments)]
     pub fn keeper_worker(
         id: u16,
+        is_miner: bool,
+        node_seed: [u8; 32],
         mut bridge: GossipBridge,
         reg_path: &std::path::Path,
         cfg: SimConfig,
@@ -1030,7 +1035,9 @@ pub mod swarm_net {
         use dinet_node::swarm::run_net_era;
         use dinet_registry::RegistryLog;
 
-        let mut mine = vec![Node::new(id, 7, false)];
+        let mut node = Node::new(id, 7, false);
+        node.signer = Box::new(dinet_crypto::Ed25519Signer::from_seed(&node_seed));
+        let mut mine = vec![node];
         // порог реестра от МИНИМАЛЬНОГО состава: переживает рост роя —
         // старые записи с меньшим кворумом не бракуются при перечитывании
         let mut reg = RegistryLog::open(reg_path, dinet_node::registry_phase::notary_min(3))
@@ -1052,7 +1059,7 @@ pub mod swarm_net {
                 continue;
             }
             mine[0].book = std::mem::take(&mut book);
-            let (era_n, miner) = if id == 0 {
+            let (era_n, miner) = if is_miner {
                 let e = era_next;
                 era_next += 1;
                 (e, 0)
@@ -1067,7 +1074,7 @@ pub mod swarm_net {
             done = Some(done.map_or(era_n, |d| d.max(era_n)));
             n_done += 1;
             out.joined.push((era_n, roster.clone()));
-            if id == 0 {
+            if is_miner {
                 if let Some(p) = &era_path {
                     let _ = std::fs::write(p, era_next.to_le_bytes());
                 }
@@ -1371,7 +1378,6 @@ enum BridgeCmd {
     Dial(Multiaddr),
     /// Опубликовать кадр в тему канала (to = адресный направляет).
     Publish { ch: u8, to: Option<u16>, bytes: Vec<u8> },
-    Quit,
 }
 
 pub struct GossipBridge {
@@ -1476,12 +1482,6 @@ impl dinet_node::transport::Transport for GossipLink {
     }
 }
 
-impl Drop for GossipBridge {
-    fn drop(&mut self) {
-        let _ = self.cmd_tx.send(BridgeCmd::Quit);
-    }
-}
-
 /// Тело сетевого потока моста (own tokio-рантайм на своей ните).
 fn gossip_node_thread(
     seed: [u8; 32],
@@ -1529,13 +1529,12 @@ fn gossip_node_thread(
             }
         }
         loop {
-            while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    BridgeCmd::Quit => return,
-                    BridgeCmd::Dial(a) => {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(BridgeCmd::Dial(a)) => {
                         let _ = swarm.dial(a);
                     }
-                    BridgeCmd::Publish { ch, to, bytes } => {
+                    Ok(BridgeCmd::Publish { ch, to, bytes }) => {
                         if bytes.len() > MAX_GOSSIP_FRAME {
                             eprintln!(
                                 "[p2p] publish ch={ch}: кадр {} Б > лимита {} Б — нужна нарезка",
@@ -1552,6 +1551,10 @@ fn gossip_node_thread(
                             Err(e) => eprintln!("[p2p] publish ch={ch}: {e:?}"),
                         }
                     }
+                    // Все ручки (мост и GossipLink) ушли — сетевой поток
+                    // больше не нужен. Живём, пока жива ХОТЯ БЫ одна.
+                    Err(std_mpsc::TryRecvError::Disconnected) => return,
+                    Err(std_mpsc::TryRecvError::Empty) => break,
                 }
             }
             // Сеть с таймаутом (возвращаемся в командную секцию).
@@ -1786,6 +1789,43 @@ mod tests {
         assert!(!got.is_empty(), "бар канала 10 не долетел до пира");
     }
 
+    /// ИНФОСФЕРА через РЕЛЕЙ: A и B не связаны напрямую, оба dial'ят
+    /// смотрителя C. Кадр CH_INFO от A обязан дойти до B gossipsub-мешем
+    /// через C (C сам канал не читает — как живой keeper, занятый эрами).
+    #[test]
+    fn info_channel_routes_through_relay_bridge() {
+        let _net = NET_LOCK.lock().unwrap();
+        use dinet_node::transport::{Transport as _, CH_INFO};
+        let mut b = GossipBridge::spawn(12, [0x52u8; 32]).expect("мост B");
+        let relay = GossipBridge::spawn(13, [0x53u8; 32]).expect("мост C");
+        let ra = relay.addr.clone().unwrap();
+        let a = GossipBridge::spawn(11, [0x51u8; 32]).expect("мост A");
+        a.dial(ra.clone());
+        b.dial(ra);
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let key = Ed25519Signer::from_seed(&[0x51u8; 32]);
+        let frame = signed_frame_bytes(
+            &key,
+            dinet_proto::MsgType::InfoAnnounce,
+            dinet_proto::Payload::InfoAnnounce {
+                info_id: [9u8; 32],
+                kind: dinet_node::infosphere::KIND_FACT,
+                author: key.pubkey(),
+                value_len: 5,
+            },
+        )
+        .expect("кадр");
+        a.send_frame(CH_INFO, None, frame);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !b.collect(CH_INFO, 12).is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("инфо-кадр A не дошёл до B через релей C");
+    }
+
     /// --net НА СЕТЕВЫХ БАРАХ: никакого OS-барьера. Минёр (id 0) стартует
     /// эры сам; прочие ждут приглашения (бар фазы 0); узел id 2 БЕЗ
     /// материала обязан войти и отдать 0-дельту (полный контур масок
@@ -1857,7 +1897,19 @@ mod tests {
             let txc = tx.clone();
             let cfg2 = cfg;
             std::thread::spawn(move || {
-                let out = swarm_net::keeper_worker(id, b, &reg, cfg2, 2026, 0, None, 5, false);
+                let out = swarm_net::keeper_worker(
+                    id,
+                    id == 0,
+                    [id as u8; 32],
+                    b,
+                    &reg,
+                    cfg2,
+                    2026,
+                    0,
+                    None,
+                    5,
+                    false,
+                );
                 let _ = txc.send((id, out.map(|o| o.joined)));
             });
         }

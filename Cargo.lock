@@ -670,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "dinet-chat",
  "dinet-client",
+ "dinet-crypto",
  "dinet-fl",
  "dinet-memory",
  "dinet-node",

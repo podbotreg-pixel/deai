@@ -35,9 +35,10 @@ use dinet_memory::kv::KvStore;
 use dinet_node::swarm::{run_era_partition, Node, SimConfig};
 use dinet_node::transport::MeshTransport;
 
-/// id телефонного узла (шаг 1 — локальные эры; сетевой ключ узла —
-/// вместе с сетевым вкладом, шаг 2+).
-const PHONE_ID: u16 = 7;
+/// id телефонного узла больше не константа: он выводится из случайного
+/// личного seed (первые 2 байта pubkey), как в webchat. Иначе все телефоны
+/// подписывали бы одним известным ключом `[7;32]`.
+///
 /// Сид ToyWorld роя: 7 — как во всём DI-NET (webchat/спулы/клиенты).
 const WORLD_SEED: u64 = 7;
 /// Порог локальной эры: каждые N валидных учительских пар.
@@ -84,6 +85,8 @@ fn kv_f32_back(b: &[u8]) -> Option<Vec<f32>> {
 pub struct PhoneCore {
     pub session: ChatSession,
     pub node: Node,
+    /// личный seed узла (Ed25519): персист в рой-KV, мост использует его же
+    pub node_seed: [u8; 32],
     /// проведено эр (всего, с учётом прошлых запусков)
     pub eras: u32,
     /// принято чек-пойнтов REVEAL (применённых к реплике чата)
@@ -108,7 +111,7 @@ impl PhoneCore {
     pub fn open(base: &Path) -> io::Result<PhoneCore> {
         let session = ChatSession::open(base)?;
         let roi = base.with_extension("рой");
-        let kv = KvStore::open(&roi)?;
+        let mut kv = KvStore::open(&roi)?;
         let kver = |k: &str| -> u32 {
             kv.get(k)
                 .map(|b| {
@@ -123,7 +126,26 @@ impl PhoneCore {
         let eras = kver("рой:eras");
         let cps = kver("рой:cps");
         let last_pairs = kver(P_LAST_PAIRS);
-        let mut node = Node::new(PHONE_ID, WORLD_SEED, false);
+        // ЛИЧНЫЙ КЛЮЧ УЗЛА: генерируется при первом старте из энтропии ОС
+        // и живёт в рой-KV (файл 0600). Не `[id;32]`: такой ключ знают все.
+        let node_seed: [u8; 32] = match kv.get("node:seed") {
+            Some(b) if b.len() == 32 => {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(&b);
+                s
+            }
+            _ => {
+                let s = dinet_crypto::random_seed()
+                    .map_err(|e| io::Error::other(format!("энтропия узла: {e}")))?;
+                kv.put("node:seed", &s)?;
+                s
+            }
+        };
+        let node_key = dinet_crypto::Ed25519Signer::from_seed(&node_seed);
+        let node_pub = node_key.pubkey();
+        let node_id = u16::from_be_bytes([node_pub[0], node_pub[1]]);
+        let mut node = Node::new(node_id, WORLD_SEED, false);
+        node.signer = Box::new(node_key); // личная подпись вместо sim-вывода
         if let Some(ab) = kv.get("рой:adapter") {
             if let Some(vals) = kv_f32_back(&ab) {
                 if vals.len() == LoRAAdapter::num_params() {
@@ -146,6 +168,7 @@ impl PhoneCore {
         Ok(PhoneCore {
             session,
             node,
+            node_seed,
             eras,
             cps,
             every: EVERY,
@@ -415,9 +438,8 @@ mod tests {
     use dinet_fl::toy_llm::LEX;
     use std::sync::Mutex;
 
-    /// Взаимоисключение СЕТЕВЫХ тестов: мост телефона — фиксированный
-    /// PeerId `[7;32]`, два параллельных экземпляра ломают друг друга
-    /// (mdns на loopback при этом переливает Hello между тестами).
+    /// Взаимоисключение СЕТЕВЫХ тестов: мосты разных тестов на loopback
+    /// видят друг друга через mdns и могут переливать Hello между роями.
     pub(crate) static NET_LOCK: Mutex<()> = Mutex::new(());
 
     /// Путь KV-ФАЙЛА сессии (как webchat `./wa`); рой-KV — сиблинг
@@ -437,6 +459,53 @@ mod tests {
             format!("{} {} {} {}", w(i), w(i + 1), w(i + 2), w(i + 3)),
             w(i + 4).to_string(),
         )
+    }
+
+    /// Личность телефона: случайный seed из ОС, персист в рой-KV, id из
+    /// pubkey; два разных каталога — две разные личности.
+    #[test]
+    fn node_identity_is_random_and_persistent() {
+        let dir = tmp("identity");
+        let a = PhoneCore::open(&dir).unwrap();
+        let seed_a = a.node_seed;
+        let pub_a = dinet_crypto::Ed25519Signer::from_seed(&seed_a).pubkey();
+        let sim_pub = dinet_crypto::Ed25519Signer::from_seed(&[7u8; 32]).pubkey();
+        assert_ne!(seed_a, [7u8; 32], "seed остался сим-выводом [7;32]");
+        assert_ne!(pub_a, sim_pub, "ключ совпал с известным сим-ключом");
+        assert_eq!(
+            a.node.id,
+            u16::from_be_bytes([pub_a[0], pub_a[1]]),
+            "NodeId не выведен из pubkey"
+        );
+        drop(a);
+
+        let b = PhoneCore::open(&dir).unwrap();
+        assert_eq!(b.node_seed, seed_a, "seed не пережил рестарт");
+        assert_eq!(
+            dinet_crypto::Ed25519Signer::from_seed(&b.node_seed).pubkey(),
+            pub_a
+        );
+        drop(b);
+
+        let dir2 = tmp("identity-other");
+        let c = PhoneCore::open(&dir2).unwrap();
+        assert_ne!(c.node_seed, seed_a, "два телефона получили один seed");
+        drop(c);
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("рой"));
+        let _ = std::fs::remove_file(&dir2);
+        let _ = std::fs::remove_file(dir2.with_extension("рой"));
+    }
+
+    /// Детерминированная локальная личность для тестов ТРАЕКТОРИИ эр:
+    /// DSL-носители эры зависят от id, поэтому при случайном id возможна
+    /// деградация и защитный отказ от чек-пойнта. Личность (seed) при этом
+    /// остаётся случайной — её проверяет node_identity_*.
+    fn open_fixed(dir: &std::path::Path) -> PhoneCore {
+        let mut core = PhoneCore::open(dir).unwrap();
+        core.node.id = 7;
+        core.node.signer = Box::new(dinet_crypto::Ed25519Signer::from_seed(&[7u8; 32]));
+        core
     }
 
     #[test]
@@ -464,7 +533,7 @@ mod tests {
     #[test]
     fn era_on_every_teaches() {
         let dir = tmp("era");
-        let mut core = PhoneCore::open(&dir).unwrap();
+        let mut core = open_fixed(&dir);
         // 3 пары — до порога эр нет
         for i in 0..3 {
             let (p, a) = mic_pair(i);
@@ -479,12 +548,13 @@ mod tests {
         assert_eq!(core.cps, 0, "note: {note}");
         assert!(note.contains("эра"), "note: {note}");
         // ещё 12 пар → эры 2–4; 4-я эра (era 3) — REVEAL: чек-пойнт 1-й
+        let mut notes = Vec::new();
         for i in 4..16 {
             let (p, a) = mic_pair(i);
-            core.teach(&p, &a).unwrap();
+            notes.push(core.teach(&p, &a).unwrap());
         }
         assert_eq!(core.eras, 4);
-        assert_eq!(core.cps, 1);
+        assert_eq!(core.cps, 1, "эры без чек-пойнта: {notes:?}");
         // KV держит счётчики и адаптер
         assert_eq!(core.kv.get("рой:cps").unwrap().len(), 4);
         assert_eq!(core.kv.get("рой:eras").unwrap().len(), 4);
@@ -498,7 +568,7 @@ mod tests {
     #[test]
     fn watermark_after_eras() {
         let dir = tmp("wm");
-        let mut core = PhoneCore::open(&dir).unwrap();
+        let mut core = open_fixed(&dir);
         assert!(!core.watermark_ok(), "свежий адаптер не несёт знака");
         assert!(core.swarm_stats().contains("водяной знак: нет"), "stats: {}", core.swarm_stats());
         for i in 0..16 {
@@ -523,7 +593,7 @@ mod tests {
         let dir = tmp("persist");
         let adapter;
         {
-            let mut core = PhoneCore::open(&dir).unwrap();
+            let mut core = open_fixed(&dir);
             core.teach("ай ви ди би", "ви").unwrap();
             assert_eq!(core.session.pairs().len(), 1);
             for i in 1..16 {
@@ -535,7 +605,7 @@ mod tests {
             adapter = core.node.adapter.as_vec();
         }
         // рестарт процесса: пары и чек-пойнт живы
-        let mut core = PhoneCore::open(&dir).unwrap();
+        let mut core = open_fixed(&dir);
         assert_eq!(core.session.pairs().len(), 16);
         assert_eq!(core.eras, 4);
         assert_eq!(core.cps, 1);

@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 dinet-chat = { path = "../dinet-chat" }
 dinet-client = { path = "../dinet-client" }
+dinet-crypto = { path = "../dinet-crypto" }
 dinet-fl = { path = "../dinet-fl" }
 dinet-memory = { path = "../dinet-memory" }
 dinet-node = { path = "../dinet-node" }

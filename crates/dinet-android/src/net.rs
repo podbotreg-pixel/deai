@@ -41,7 +41,7 @@ impl PhoneCore {
         }
         let mut bridge = dinet_p2p::GossipBridge::spawn_on(
             self.node.id,
-            [self.node.id as u8; 32],
+            self.node_seed,
             "/ip4/0.0.0.0/tcp/0",
         )
         .map_err(|e| format!("мост не поднялся: {e}"))?;
@@ -118,7 +118,7 @@ impl PhoneCore {
         }
         let mut bridge = dinet_p2p::GossipBridge::spawn_on(
             self.node.id,
-            [self.node.id as u8; 32],
+            self.node_seed,
             "/ip4/0.0.0.0/tcp/0",
         )
         .map_err(|e| format!("мост не поднялся: {e}"))?;
@@ -224,8 +224,9 @@ mod tests {
             core.add_peer(a).unwrap();
         }
         let note = core.net_probe().unwrap();
+        let pid = core.node.id;
         stop.store(true, Ordering::Relaxed); // волна набрана — тишина
-        assert!(note.contains("состав [0, 1, 7]"), "note: {note}");
+        assert!(note.contains(&format!("состав [0, 1, {pid}]")), "note: {note}");
         assert!(note.contains("3 узлов"), "note: {note}");
         assert_eq!(core.eras, 0, "probe не гонит эр");
         assert_eq!(core.cps, 0, "probe не трогает чек-пойнты");
@@ -233,7 +234,7 @@ mod tests {
         drop(core);
         let core = PhoneCore::open(&dir).unwrap();
         let s = core.swarm_stats();
-        assert!(s.contains("[0, 1, 7]"), "{s}");
+        assert!(s.contains(&format!("[0, 1, {pid}]")), "{s}");
         assert!(s.contains("видели 0 мин назад"), "{s}");
         // анонсерам — выйти (итерация ≤200мс), мостам — упасть: следующий
         // сетевой тест под локом начинает в тишине

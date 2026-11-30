@@ -26,34 +26,61 @@ fn main() -> Result<(), String> {
 
     println!("поднимаю {n} смотрителей на портах {port0}..{} (эра старт {era0})...", port0 + n - 1);
     let mut bridges = Vec::new();
-    for id in 0..n {
-        let listen = format!("/ip4/0.0.0.0/tcp/{}", port0 + id);
-        bridges.push(
-            dinet_p2p::GossipBridge::spawn_on(id, [id as u8; 32], &listen)
-                .map_err(|e| format!("узел {id}: {e}"))?,
-        );
-    }
+    let mut node_ids = Vec::new();
+    let mut node_seeds = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
     for i in 0..n {
-        for j in 0..n {
+        let listen = format!("/ip4/0.0.0.0/tcp/{}", port0 + i);
+        // ЛИЧНЫЙ ключ смотрителя: генерируется при первом запуске и
+        // персистится (0600). Не `[i;32]` — такой ключ знают все, и любой
+        // мог бы подписывать кадры от имени смотрителя.
+        let seed_path = std::path::Path::new(&dir).join(format!("keeper-{i}.seed"));
+        let seed = dinet_crypto::load_or_create_seed(&seed_path)
+            .map_err(|e| format!("seed смотрителя {i}: {e}"))?;
+        let pubkey = dinet_crypto::Ed25519Signer::from_seed(&seed).pubkey();
+        // GossipBridge выводит id узла из первых двух байт pubkey; сдвигать
+        // его нельзя — иначе id и подпись разойдутся. Коллизия 1/65536:
+        // честно падаем с подсказкой, пока NodeId не станет полным хешем.
+        let node_id = u16::from_be_bytes([pubkey[0], pubkey[1]]);
+        if !used_ids.insert(node_id) {
+            return Err(format!(
+                "коллизия NodeId {node_id} у смотрителя {i}; удалите {} или задайте другой каталог",
+                seed_path.display()
+            ));
+        }
+        println!("смотритель {i}: узел {node_id} (pub {:02x}{:02x}…)", pubkey[0], pubkey[1]);
+        bridges.push(
+            dinet_p2p::GossipBridge::spawn_on(node_id, seed, &listen)
+                .map_err(|e| format!("узел {node_id}: {e}"))?,
+        );
+        node_ids.push(node_id);
+        node_seeds.push(seed);
+    }
+    for (i, b) in bridges.iter().enumerate() {
+        for j in 0..n as usize {
             if i != j {
                 // промах dial — не беда: mdns сам досвяжет соседей на хосте
-                let _ = bridges[i as usize].dial_str(&format!("127.0.0.1:{}", port0 + j));
+                let _ = b.dial_str(&format!("127.0.0.1:{}", port0 + j as u16));
             }
         }
     }
     std::thread::sleep(Duration::from_millis(1600)); // graft mesh
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    for id in 0..n {
+    for i in 0..n as usize {
         let bridge = bridges.remove(0);
-        let reg = std::path::Path::new(&dir).join(format!("r{id}.dlog"));
+        let node_id = node_ids[i];
+        let seed = node_seeds[i];
+        let reg = std::path::Path::new(&dir).join(format!("r{i}.dlog"));
         let era_p = era_path.clone();
         let tx = tx.clone();
         std::thread::Builder::new()
-            .name(format!("keeper-{id}"))
+            .name(format!("keeper-{i}"))
             .spawn(move || {
                 let out = dinet_p2p::swarm_net::keeper_worker(
-                    id,
+                    node_id,
+                    i == 0, // минёр — первый смотритель (счётчик эр)
+                    seed,
                     bridge,
                     &reg,
                     dinet_node::swarm::SimConfig::default(),
@@ -65,7 +92,7 @@ fn main() -> Result<(), String> {
                 );
                 let _ = tx.send(out.map(|_| ()));
             })
-            .map_err(|e| format!("поток узла {id}: {e}"))?;
+            .map_err(|e| format!("поток узла {node_id}: {e}"))?;
     }
     println!(
         "смотрители живы; адреса для клиентов: 127.0.0.1:{port0}..{} (телефон-эмулятор: 10.0.2.2:{port0}..{})",
