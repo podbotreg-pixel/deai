@@ -78,7 +78,7 @@ impl Enc {
         Enc { buf: Vec::new() }
     }
     fn pad(&mut self, a: usize) {
-        while self.buf.len() % a != 0 {
+        while !self.buf.len().is_multiple_of(a) {
             self.buf.push(0);
         }
     }

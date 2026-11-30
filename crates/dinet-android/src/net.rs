@@ -161,7 +161,7 @@ impl PhoneCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{NET_LOCK, tmp};
+    use crate::tests::tmp;
     use dinet_node::join::roster_announce;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,19 +176,17 @@ mod tests {
     }
 
     /// Probe поверх РЕАЛЬНОГО TCP: два узла роя (loopback, Hello-волна)
-    /// + телефон — состав [0,1,7] виден, эр НЕТ (probe не вклад), состав
+    /// и телефон — состав [0, 1, <id телефона>] виден, эр НЕТ (probe не
+    /// вклад). Состав и «видели» персистят: рестарт → экран «Рой».
     ///
-    /// и «видели» персистят (рестарт → экран «Рой» читает из KV).
-    ///
-    /// Взаимоисключение с другими сетевыми тестами (NET_LOCK — мост
-    ///
-    /// телефона фиксированный `[7;32]`, mdns переливает Hello).
+    /// Взаимоисключение с другими сетевыми тестами: файловый lock
+    /// dinet-testkit (mdns на loopback переливает Hello между роями).
     #[test]
     fn probe_over_real_network() {
-        let _net = NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _net = dinet_testkit::lock_net();
         let dir = tmp("probe");
         // мосты узлов роя: сиды 0x50+id — PeerId отличен от телефона
-        // ([id;32]) и от соседних сьютов (mdns/loopback-коллизии
+        // (случайный seed) и от соседних сьютов (mdns/loopback-коллизии
         // одинаковых PeerId связывали чужие рои и теряли кадры)
         let mut bridges = Vec::new();
         for id in [0u16, 1] {

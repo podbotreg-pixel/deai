@@ -1,0 +1,15 @@
+DI-NET licensing
+================
+
+Ядро DI-NET распространяется под GNU Affero General Public License v3.0
+или позднее (AGPL-3.0-or-later). Полный текст — LICENSE-AGPL-3.0.
+
+Крейт `dinet-proto` (wire-протокол) распространяется под Apache License
+2.0. Полный текст — LICENSE-APACHE.
+
+AGPL выбрана для ядра как анти-приватизационная: любой, кто запускает
+изменённое ядро как сетевой сервис, обязан открыть изменения. Протокол
+под Apache-2.0, чтобы независимые клиенты и SDK могли реализовывать
+DI-NET без ограничений.
+
+Copyright (C) DI-NET contributors.

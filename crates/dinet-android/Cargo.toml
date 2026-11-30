@@ -13,6 +13,9 @@ description = "Телефонное ядро DI-NET (M3): тот же Rust-ст�
 name = "dinet_phone"
 crate-type = ["cdylib", "rlib"]
 
+[dev-dependencies]
+dinet-testkit = { path = "../dinet-testkit" }
+
 [dependencies]
 dinet-chat = { path = "../dinet-chat" }
 dinet-client = { path = "../dinet-client" }

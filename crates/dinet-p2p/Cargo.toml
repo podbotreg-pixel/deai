@@ -18,3 +18,4 @@ futures = "0.3"
 libp2p-mdns = "0.49"
 
 [dev-dependencies]
+dinet-testkit = { path = "../dinet-testkit" }

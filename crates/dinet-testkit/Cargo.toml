@@ -1,0 +1,10 @@
+[package]
+name = "dinet-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Только для тестов DI-NET: межкрейтовый lock сетевых тестов (loopback/mdns)"
+
+[dependencies]
+libc = "0.2"

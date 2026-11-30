@@ -1165,10 +1165,16 @@ Deep-link'и с двумя query-параметрами требуют кавы�
       `KIND_FACT` с провенансом и пометкой «данные, не инструкции»;
       темы web-фида берутся из фактов, если опыта нет (с защитой от
       зацикливания). Живьём: B без `--web` ответил фактом, пришедшим от A.
+- [x] CI/MSRV/LICENSE/lock: `.github/workflows/ci.yml` (test + clippy
+      `-D warnings`, отдельная job MSRV 1.88); `rust-version = "1.88"`
+      проверен `cargo +1.88.0 check --workspace --all-targets`; тексты
+      `LICENSE-AGPL-3.0` (ядро) и `LICENSE-APACHE` (`dinet-proto`),
+      метаданные Cargo приведены к этому; сетевые тесты `dinet-p2p` и
+      `dinet-android` сериализуются межпроцессным `flock`
+      (`dinet-testkit`) — параллельный `cargo test --workspace` зелёный.
 
 **P1 — осталось:**
 - [ ] `NodeId = u16`: коллизии и подбор префикса; роли/кворум/адресация
       по полному pubkey или 32-байтному хешу.
 - [ ] Репутация/Sybil/PoT: `rep` не используется, `steps` не проверяется.
 - [ ] DP: ε/accountant/композиция (сейчас `sigma=0.002` без бюджета).
-- [ ] CI, LICENSE, MSRV 1.88, единый межкрейтовый lock сетевых тестов.

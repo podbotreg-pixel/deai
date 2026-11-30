@@ -72,12 +72,14 @@ fn kv_f32(v: &[f32]) -> Vec<u8> {
 
 /// little-endian байты → f32-массив (None — длина не кратна 4).
 fn kv_f32_back(b: &[u8]) -> Option<Vec<f32>> {
-    if b.len() % 4 != 0 {
+    if !b.len().is_multiple_of(4) {
         return None;
     }
     Some(
-        b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect(),
     )
 }
@@ -203,7 +205,7 @@ impl PhoneCore {
             .map_err(|e| e.to_string())?;
         let pairs = self.valid_pairs().len();
         let mut note = format!("пара #{idx} записана; обучающих: {pairs}");
-        if pairs as u32 % self.every.max(1) == 0 {
+        if (pairs as u32).is_multiple_of(self.every.max(1)) {
             if let Some(era) = self.era_tick() {
                 note.push_str("; ");
                 note.push_str(&era);
@@ -376,8 +378,10 @@ impl PhoneCore {
             .kv
             .get(P_LAST_ROSTER)
             .map(|b| {
-                b.chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                b.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect()
             })
             .unwrap_or_default();
@@ -436,11 +440,9 @@ fn now_ts() -> u64 {
 mod tests {
     use super::*;
     use dinet_fl::toy_llm::LEX;
-    use std::sync::Mutex;
-
-    /// Взаимоисключение СЕТЕВЫХ тестов: мосты разных тестов на loopback
-    /// видят друг друга через mdns и могут переливать Hello между роями.
-    pub(crate) static NET_LOCK: Mutex<()> = Mutex::new(());
+    // Сетевые тесты сериализуются межкрейтовым файловым lock'ом
+    // (dinet-testkit): мосты на loopback видят друг друга через mdns
+    // и могут переливать Hello между роями.
 
     /// Путь KV-ФАЙЛА сессии (как webchat `./wa`); рой-KV — сиблинг
     /// `<base>.рой`. Чистим и файл, и рой-сиблинга от прошлых запусков.
@@ -745,14 +747,14 @@ mod tests {
     /// Сетевой вклад против недостижимого роя: мост поднимается, dial
     /// промахивается, волна вымирает → честная ошибка «мало пиров»
     /// (воркер просто выходит, без паник и висяков).
-    /// Взаимоисключение с другими СЕТЕВЫМИ тестами (NET_LOCK): мост
-    /// телефона — фиксированный PeerId `[id;32]`, два параллельных
-    /// ломают друг друга, а mdns на loopback переливает Hello между
-    /// тестами (потому же НЕ гонять крейт параллельно с живым
-    /// swarmkeeper/эмулятором — mdns найдёт настоящий рой).
+    /// Взаимоисключение с другими СЕТЕВЫМИ тестами: файловый lock
+    /// dinet-testkit сериализует мосты разных крейтов и процессов —
+    /// mdns на loopback переливает Hello между роями. Живой
+    /// swarmkeeper/эмулятор тоже виден по mdns: не гонять их
+    /// одновременно с тестами.
     #[test]
     fn net_tick_unreachable_degrades_cleanly() {
-        let _net = crate::tests::NET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _net = dinet_testkit::lock_net();
         let dir = tmp("net-unreach");
         let mut core = PhoneCore::open(&dir).unwrap();
         core.add_peer("127.0.0.1:1").unwrap(); // закрытый порт

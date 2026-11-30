@@ -534,6 +534,9 @@ pub mod swarm_net {
         pub dialogs_seed: u64,
         /// seed эр-published (одинаковый с сим-копией)
         pub seed: u64,
+        /// ожидаемый состав: волна не закрывается по тишине, пока не собраны
+        /// все (под нагрузкой gossipsub может задержать первые заявки)
+        pub expected: Vec<NodeId>,
     }
 
     struct WorkerOut {
@@ -566,17 +569,21 @@ pub mod swarm_net {
         // --- СОСТАВ: волна заявок до тишины (консенсус состава v0). Окно
         // щедрое (5 тихих кругов): graft gossipsub идёт по heartbeat-таймеру
         // на каждые темы, поздние заявки обязаны доехать до волны каждого.
+        // По тишине закрываемся только когда собраны ВСЕ ожидаемые: под
+        // нагрузкой первые заявки могут опоздать на несколько кругов.
         let mut quiet = 0u32;
-        for _ in 0..60 {
+        for _ in 0..120 {
             roster_announce(&mut mine[0], &mut bridge);
-            settled(70);
+            settled(100);
             let fresh = roster_listen(&mut mine[0], &mut book, &mut bridge);
             if fresh == 0 {
                 quiet += 1;
             } else {
                 quiet = 0;
             }
-            if quiet >= 5 {
+            let roster = roster_now(id, &book);
+            let complete = plan.expected.iter().all(|e| roster.contains(e));
+            if quiet >= 5 && complete {
                 break;
             }
         }
@@ -706,8 +713,13 @@ pub mod swarm_net {
         let mut joins = Vec::new();
         for id in 0..n as u16 {
             let byz = id as usize == n - 1 && with_byz;
-            let plan =
-                EraPlan { eras, cfg, dialogs_seed: 409_009, seed: 2026 };
+            let plan = EraPlan {
+                eras,
+                cfg,
+                dialogs_seed: 409_009,
+                seed: 2026,
+                expected: want.clone(),
+            };
             let bm = batchmaker.clone();
             let bar2 = bar.clone();
             let txc = tx.clone();
@@ -1649,10 +1661,9 @@ mod tests {
     use dinet_fl::toy_llm::toy_world::honesty_batch;
     use dinet_node::swarm::{Node, NodeId, PeerBook, SimConfig};
 
-    /// Все тесты модуля поднимают РЕАЛЬНЫЕ мосты (loopback-порты + mdns).
-    /// Параллельный запуск ломает roster/Hello волну соседнего теста —
-    /// сериализуем, как в dinet-android.
-    static NET_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Все тесты модуля поднимают РЕАЛЬНЫЕ мосты (loopback-порты + mdns).
+    // Параллельный запуск ломает roster/Hello волну соседнего теста —
+    // сериализуем межкрейтовым файловым lock'ом (dinet-testkit).
 
     /// Лимит gossipsub должен вмещать манифест 20-МБ блоба и RegOffer,
     /// а не молча резать их на дефолтных 64 КиБ.
@@ -1672,7 +1683,7 @@ mod tests {
     /// Это то же поведение, что build-сервер делает для эпох — только адресация.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p2p_full_mesh_frames_verified_end_to_end() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         run_mesh_exchange(3).await.expect("полный меш без подделок");
     }
 
@@ -1681,7 +1692,7 @@ mod tests {
     /// Все реплики обязаны сойтись БИТ-В-БИТ с in-memory симуляцией.
     #[test]
     fn p2p_swarm_eras_over_real_network_match_mesh_simulation() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let mean = swarm_net::run_network_eras(4, 2, 2, false, 2026)
             .expect("роевые эры поверх TCP");
         assert!(mean > 0.3, "replica обязана учиться: mean {mean}");
@@ -1693,7 +1704,7 @@ mod tests {
     /// с in-memory симуляцией и сама с собой (реплики/реестры).
     #[test]
     fn p2p_client_eras_compose_ledger_bit_identical() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let bm: swarm_net::BatchMaker =
             Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
         let run = swarm_net::run_network_client_eras(4, 3, 3, false, bm, true)
@@ -1717,7 +1728,7 @@ mod tests {
     /// fail > pass, кворум у ВСЕХ узлов отвергает анонс; реестр не тронут.
     #[test]
     fn p2p_byz_aggregator_caught_over_real_network() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let bm: swarm_net::BatchMaker =
             Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
         let run = swarm_net::run_network_client_eras(4, 4, 99, true, bm, true)
@@ -1748,7 +1759,7 @@ mod tests {
     /// византиец (25% роя) не роняет медиану — рой продолжает учиться.
     #[test]
     fn dsl_distill_over_real_network() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let bm: swarm_net::BatchMaker =
             Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
         let run = swarm_net::run_network_client_eras(4, 4, 3, true, bm, true)
@@ -1770,7 +1781,7 @@ mod tests {
     /// мостами (без эр/узла — только транспорт).
     #[test]
     fn p2p_channel10_routes_between_bridges() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         use dinet_node::transport::Transport as _;
         let mut b0 = GossipBridge::spawn(0, [0u8; 32]).expect("мост 0");
         let mut b1 = GossipBridge::spawn(1, [1u8; 32]).expect("мост 1");
@@ -1794,7 +1805,7 @@ mod tests {
     /// через C (C сам канал не читает — как живой keeper, занятый эрами).
     #[test]
     fn info_channel_routes_through_relay_bridge() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         use dinet_node::transport::{Transport as _, CH_INFO};
         let mut b = GossipBridge::spawn(12, [0x52u8; 32]).expect("мост B");
         let relay = GossipBridge::spawn(13, [0x53u8; 32]).expect("мост C");
@@ -1832,7 +1843,7 @@ mod tests {
     /// отменяется у роя). Реестры бит-в-бит, реплики сошлись.
     #[test]
     fn p2p_net_era_no_os_barrier_invite_join() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let bm: swarm_net::BatchMaker =
             Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
         let run = swarm_net::run_client_eras_netbar(3, 4, 3, bm, true)
@@ -1856,7 +1867,7 @@ mod tests {
     /// всех один, реестр клиента получает REVEAL-запись.
     #[test]
     fn keeper_dynamic_join() {
-        let _net = NET_LOCK.lock().unwrap();
+        let _net = dinet_testkit::lock_net();
         let dir = std::env::temp_dir().join(format!("dinet-keeper-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

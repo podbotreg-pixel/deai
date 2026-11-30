@@ -676,6 +676,7 @@ dependencies = [
  "dinet-node",
  "dinet-p2p",
  "dinet-registry",
+ "dinet-testkit",
 ]
 
 [[package]]
@@ -776,6 +777,7 @@ dependencies = [
  "dinet-node",
  "dinet-proto",
  "dinet-registry",
+ "dinet-testkit",
  "futures",
  "libp2p",
  "libp2p-mdns",
@@ -794,6 +796,13 @@ name = "dinet-registry"
 version = "0.1.0"
 dependencies = [
  "dinet-crypto",
+]
+
+[[package]]
+name = "dinet-testkit"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
