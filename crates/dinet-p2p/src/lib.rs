@@ -58,6 +58,227 @@ use tokio::sync::mpsc;
 /// идти кусками (BlobChunk / LoRA-релей).
 pub const MAX_GOSSIP_FRAME: usize = 8 * 1024 * 1024;
 
+/// Нарезка кадров, не влезающих в лимит gossipsub (например, `UpdShare`
+/// до 24 МБ). Конверт: `0xFF | transfer_id(4) | idx(2) | total(2) | chunk`.
+/// Сырой кадр всегда начинается с версии протокола (0), поэтому `0xFF`
+/// однозначно отличает конверт. Куски идут обычными gossip-сообщениями
+/// того же канала; получатель собирает их по (peer, ch, transfer_id).
+mod chunks {
+    use super::PeerId;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub const MAGIC: u8 = 0xFF;
+    pub const HEADER: usize = 9;
+    /// Размер полезной части куска: заведомо ниже лимита gossipsub.
+    pub const PAYLOAD: usize = 1024 * 1024;
+    /// Потолок собранного кадра: протокол допускает 24 МБ + заголовки.
+    pub const MAX_FRAME: usize = 32 * 1024 * 1024;
+    pub const MAX_CHUNKS: usize = MAX_FRAME.div_ceil(PAYLOAD);
+    /// Несобранные передачи старше TTL выбрасываются (узел ушёл/потеря).
+    const TTL: Duration = Duration::from_secs(30);
+    const MAX_PARTIALS: usize = 8;
+    /// Общий потолок буферов сборки: Sybil не должен раздуть память
+    /// параллельными «передачами».
+    const MAX_BUFFERED: usize = 64 * 1024 * 1024;
+
+    static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+    pub fn next_id() -> u32 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Разбить кадр на конверты. Пустой кадр не режется (нечего слать).
+    pub fn split(frame: &[u8], id: u32) -> Vec<Vec<u8>> {
+        if frame.is_empty() {
+            return Vec::new();
+        }
+        let total = frame.len().div_ceil(PAYLOAD);
+        debug_assert!(total <= MAX_CHUNKS);
+        (0..total)
+            .map(|i| {
+                let start = i * PAYLOAD;
+                let end = (start + PAYLOAD).min(frame.len());
+                let mut v = Vec::with_capacity(HEADER + end - start);
+                v.push(MAGIC);
+                v.extend_from_slice(&id.to_be_bytes());
+                v.extend_from_slice(&(i as u16).to_be_bytes());
+                v.extend_from_slice(&(total as u16).to_be_bytes());
+                v.extend_from_slice(&frame[start..end]);
+                v
+            })
+            .collect()
+    }
+
+    struct Partial {
+        total: u16,
+        got: u16,
+        bytes: usize,
+        parts: Vec<Option<Vec<u8>>>,
+        at: Instant,
+    }
+
+    /// Сборщик кусков. Ключ включает канал и PeerId источника, чтобы
+    /// параллельные передачи разных узлов не перемешивались.
+    #[derive(Default)]
+    pub struct Reassembler {
+        partials: HashMap<(PeerId, u8, u32), Partial>,
+        total_bytes: usize,
+    }
+
+    impl Reassembler {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Принять кусок. `Some(frame)` — передача завершена; `None` —
+        /// ещё собираем, дубль или битый кусок (битый отбрасывается).
+        pub fn accept(&mut self, source: PeerId, ch: u8, data: &[u8]) -> Option<Vec<u8>> {
+            self.gc();
+            if data.len() < HEADER || data[0] != MAGIC {
+                return None;
+            }
+            let id = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+            let idx = u16::from_be_bytes([data[5], data[6]]);
+            let total = u16::from_be_bytes([data[7], data[8]]);
+            let body = &data[HEADER..];
+            if total == 0 || total as usize > MAX_CHUNKS || idx >= total {
+                return None;
+            }
+            if body.is_empty() || body.len() > PAYLOAD {
+                return None;
+            }
+            // Все куски кроме последнего обязаны быть полными: иначе
+            // злоумышленник соберёт кадр из произвольных обрывков.
+            if idx + 1 < total && body.len() != PAYLOAD {
+                return None;
+            }
+            let key = (source, ch, id);
+            if let Some(p) = self.partials.get(&key) {
+                if p.total != total {
+                    if let Some(p) = self.partials.remove(&key) {
+                        self.total_bytes -= p.bytes;
+                    }
+                    return None;
+                }
+            } else {
+                if self.partials.len() >= MAX_PARTIALS {
+                    self.gc();
+                    if self.partials.len() >= MAX_PARTIALS {
+                        return None;
+                    }
+                }
+                self.partials.insert(
+                    key,
+                    Partial {
+                        total,
+                        got: 0,
+                        bytes: 0,
+                        parts: vec![None; total as usize],
+                        at: Instant::now(),
+                    },
+                );
+            }
+            if self.partials.get(&key)?.parts[idx as usize].is_some() {
+                return None; // дубль не ломает сборку
+            }
+            let overflow = {
+                let p = self.partials.get(&key)?;
+                p.bytes + body.len() > MAX_FRAME
+                    || self.total_bytes + body.len() > MAX_BUFFERED
+            };
+            if overflow {
+                if let Some(p) = self.partials.remove(&key) {
+                    self.total_bytes -= p.bytes;
+                }
+                return None;
+            }
+            let p = self.partials.get_mut(&key)?;
+            p.bytes += body.len();
+            p.got += 1;
+            p.at = Instant::now();
+            p.parts[idx as usize] = Some(body.to_vec());
+            self.total_bytes += body.len();
+            if p.got != p.total {
+                return None;
+            }
+            let done = self.partials.remove(&key)?;
+            self.total_bytes -= done.bytes;
+            let mut frame = Vec::with_capacity(done.bytes);
+            for part in done.parts {
+                frame.extend_from_slice(part.as_deref()?);
+            }
+            Some(frame)
+        }
+
+        fn gc(&mut self) {
+            let now = Instant::now();
+            let mut freed = 0usize;
+            self.partials.retain(|_, p| {
+                let keep = now.duration_since(p.at) < TTL;
+                if !keep {
+                    freed += p.bytes;
+                }
+                keep
+            });
+            self.total_bytes -= freed;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn peer() -> PeerId {
+            let k = libp2p::identity::Keypair::generate_ed25519();
+            k.public().to_peer_id()
+        }
+
+        #[test]
+        fn split_and_reassemble_out_of_order_with_duplicates() {
+            let data: Vec<u8> = (0..(2 * PAYLOAD + 123)).map(|i| (i % 251) as u8).collect();
+            let msgs = split(&data, 77);
+            assert_eq!(msgs.len(), 3);
+            assert!(msgs.iter().all(|m| m.len() <= HEADER + PAYLOAD));
+            let src = peer();
+            let mut r = Reassembler::new();
+            assert!(r.accept(src, 4, &msgs[2]).is_none());
+            assert!(r.accept(src, 4, &msgs[0]).is_none());
+            assert!(r.accept(src, 4, &msgs[0]).is_none(), "дубль не ломает сборку");
+            assert_eq!(r.accept(src, 4, &msgs[1]).as_deref(), Some(data.as_slice()));
+        }
+
+        #[test]
+        fn split_respects_gossip_limit_for_protocol_max() {
+            let data = vec![7u8; 24 * 1024 * 1024];
+            let msgs = split(&data, 1);
+            assert!(msgs.iter().all(|m| m.len() <= crate::MAX_GOSSIP_FRAME));
+            assert!(msgs.len() <= MAX_CHUNKS);
+        }
+
+        #[test]
+        fn rejects_oversized_and_bad_chunks() {
+            let src = peer();
+            let mut r = Reassembler::new();
+            // total больше потолка
+            let mut bad = vec![MAGIC, 0, 0, 0, 1, 0, 0, 0xFF, 0xFF];
+            bad.extend_from_slice(&[1u8; 8]);
+            assert!(r.accept(src, 0, &bad).is_none());
+            // неполный не-последний кусок
+            let mut bad = vec![MAGIC, 0, 0, 0, 2, 0, 0, 0, 2];
+            bad.extend_from_slice(&[1u8; 8]);
+            assert!(r.accept(src, 0, &bad).is_none());
+            // другой канал не мешает и не завершает передачу
+            let data = vec![3u8; PAYLOAD + 1];
+            let msgs = split(&data, 3);
+            assert!(r.accept(src, 0, &msgs[0]).is_none());
+            assert!(r.accept(src, 1, &msgs[1]).is_none());
+            assert_eq!(r.accept(src, 0, &msgs[1]).as_deref(), Some(data.as_slice()));
+        }
+    }
+}
+
 /// Срок жизни конфига gossipsub: mesh 1..=10 (маленькие рои должны graft-ить
 /// быстро и не выкидывать пары).
 fn gossip_config() -> Result<gossipsub::Config, gossipsub::ConfigBuilderError> {
@@ -197,6 +418,7 @@ pub async fn spawn_node(seed: [u8; 32]) -> Result<NodeHandle, String> {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<NodeEvent>();
     tokio::spawn(async move {
+        let mut reassembler = chunks::Reassembler::new();
         loop {
             tokio::select! {
                 cmd = cmd_rx.recv() => match cmd {
@@ -205,20 +427,28 @@ pub async fn spawn_node(seed: [u8; 32]) -> Result<NodeHandle, String> {
                         let _ = swarm.dial(a);
                     }
                     Some(Cmd::Publish(bytes)) => {
-                        if bytes.len() > MAX_GOSSIP_FRAME {
+                        if bytes.len() > chunks::MAX_FRAME {
                             eprintln!(
-                                "[p2p] publish: кадр {} Б > лимита {} Б — нужна нарезка",
+                                "[p2p] publish: кадр {} Б > потолка сборки {} Б",
                                 bytes.len(),
-                                MAX_GOSSIP_FRAME
+                                chunks::MAX_FRAME
                             );
                             continue;
                         }
-                        match swarm.behaviour_mut().gossip.publish(topic.hash(), bytes) {
-                            Ok(_) => {}
-                            // нет подписчиков/повтор — штатные ситуации
-                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
-                            | Err(gossipsub::PublishError::Duplicate) => {}
-                            Err(e) => eprintln!("[p2p] publish не удался: {e:?}"),
+                        // Крупный кадр режем на куски под лимит gossipsub.
+                        let msgs = if bytes.len() > MAX_GOSSIP_FRAME {
+                            chunks::split(&bytes, chunks::next_id())
+                        } else {
+                            vec![bytes]
+                        };
+                        for msg in msgs {
+                            match swarm.behaviour_mut().gossip.publish(topic.hash(), msg) {
+                                Ok(_) => {}
+                                // нет подписчиков/повтор — штатные ситуации
+                                Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
+                                | Err(gossipsub::PublishError::Duplicate) => {}
+                                Err(e) => eprintln!("[p2p] publish не удался: {e:?}"),
+                            }
                         }
                     }
                 },
@@ -229,7 +459,16 @@ pub async fn spawn_node(seed: [u8; 32]) -> Result<NodeHandle, String> {
                     SwarmEvent::Behaviour(NodeBehaviourEvent::Gossip(
                         gossipsub::Event::Message { message, .. },
                     )) => {
-                        if let Some(frame) = verify_frame(&message.data, message.source.unwrap_or(peer_id)) {
+                        let source = message.source.unwrap_or(peer_id);
+                        let raw = if message.data.first() == Some(&chunks::MAGIC) {
+                            match reassembler.accept(source, 0, &message.data) {
+                                Some(frame) => frame,
+                                None => continue, // ещё собираем/битый кусок
+                            }
+                        } else {
+                            message.data
+                        };
+                        if let Some(frame) = verify_frame(&raw, source) {
                             let _ = ev_tx.send(NodeEvent::Frame(frame));
                         } else {
                             // Отбраковка: мусор/подделка не тиражируется наружу.
@@ -1540,6 +1779,7 @@ fn gossip_node_thread(
                 }
             }
         }
+        let mut reassembler = chunks::Reassembler::new();
         loop {
             loop {
                 match cmd_rx.try_recv() {
@@ -1547,20 +1787,29 @@ fn gossip_node_thread(
                         let _ = swarm.dial(a);
                     }
                     Ok(BridgeCmd::Publish { ch, to, bytes }) => {
-                        if bytes.len() > MAX_GOSSIP_FRAME {
+                        if bytes.len() > chunks::MAX_FRAME {
                             eprintln!(
-                                "[p2p] publish ch={ch}: кадр {} Б > лимита {} Б — нужна нарезка",
+                                "[p2p] publish ch={ch}: кадр {} Б > потолка сборки {} Б",
                                 bytes.len(),
-                                MAX_GOSSIP_FRAME
+                                chunks::MAX_FRAME
                             );
                             continue;
                         }
+                        // Крупный кадр режем на куски под лимит gossipsub;
+                        // сборка — на приёме по (peer, ch, transfer_id).
+                        let msgs = if bytes.len() > MAX_GOSSIP_FRAME {
+                            chunks::split(&bytes, chunks::next_id())
+                        } else {
+                            vec![bytes]
+                        };
                         let t = gossipsub::IdentTopic::new(topic_name(ch, to));
-                        match swarm.behaviour_mut().gossip.publish(t.hash(), bytes) {
-                            Ok(_) => {}
-                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
-                            | Err(gossipsub::PublishError::Duplicate) => {}
-                            Err(e) => eprintln!("[p2p] publish ch={ch}: {e:?}"),
+                        for msg in msgs {
+                            match swarm.behaviour_mut().gossip.publish(t.hash(), msg) {
+                                Ok(_) => {}
+                                Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
+                                | Err(gossipsub::PublishError::Duplicate) => {}
+                                Err(e) => eprintln!("[p2p] publish ch={ch}: {e:?}"),
+                            }
                         }
                     }
                     // Все ручки (мост и GossipLink) ушли — сетевой поток
@@ -1594,9 +1843,16 @@ fn gossip_node_thread(
                     gossipsub::Event::Message { message, .. },
                 ))) => {
                     if let Some(ch) = topic_channel(&message.topic) {
-                        if let Some(frame) =
-                            verify_frame(&message.data, message.source.unwrap_or(peer_id_of))
-                        {
+                        let source = message.source.unwrap_or(peer_id_of);
+                        let raw = if message.data.first() == Some(&chunks::MAGIC) {
+                            match reassembler.accept(source, ch, &message.data) {
+                                Some(frame) => frame,
+                                None => continue, // ещё собираем/битый кусок
+                            }
+                        } else {
+                            message.data
+                        };
+                        if let Some(frame) = verify_frame(&raw, source) {
                             queues[usize::from(ch)].lock().expect("queue").push(frame);
                         }
                     }
@@ -1835,6 +2091,50 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         panic!("инфо-кадр A не дошёл до B через релей C");
+    }
+
+    /// Крупный кадр (> лимита gossipsub 8 МиБ) режется на куски и
+    /// собирается на пире в исходные байты; подпись проверяется уже
+    /// после сборки, поэтому куски не могут подменить payload.
+    #[test]
+    fn large_frame_is_sliced_and_reassembled_over_gossip() {
+        let _net = dinet_testkit::lock_net();
+        use dinet_node::transport::{Transport as _, CH_SHARES};
+        let a = GossipBridge::spawn(21, [0x61u8; 32]).expect("мост A");
+        let mut b = GossipBridge::spawn(22, [0x62u8; 32]).expect("мост B");
+        b.dial(a.addr.clone().expect("адрес A"));
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        let key = Ed25519Signer::from_seed(&[0x61u8; 32]);
+        let share = vec![0xABu8; MAX_GOSSIP_FRAME + 256 * 1024];
+        let frame = signed_frame_bytes(
+            &key,
+            dinet_proto::MsgType::UpdShare,
+            dinet_proto::Payload::UpdShare {
+                era_id: [1u8; 32],
+                agg_id: [2u8; 32],
+                c_share: share.clone(),
+                nonce: [3u8; 16],
+            },
+        )
+        .expect("кадр");
+        assert!(frame.len() > MAX_GOSSIP_FRAME, "кадр {} Б", frame.len());
+        a.send_frame(CH_SHARES, None, frame);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            let got = b.collect(CH_SHARES, 22);
+            if let Some(raw) = got.first() {
+                let f = dinet_proto::Frame::decode(raw).expect("собранный кадр декодируется");
+                match f.payload {
+                    dinet_proto::Payload::UpdShare { c_share, .. } => {
+                        assert_eq!(c_share, share, "куски собраны не в тот кадр");
+                    }
+                    other => panic!("не тот payload: {other:?}"),
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("крупный кадр не собрался за 30с");
     }
 
     /// --net НА СЕТЕВЫХ БАРАХ: никакого OS-барьера. Минёр (id 0) стартует

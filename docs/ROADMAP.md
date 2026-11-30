@@ -1144,7 +1144,11 @@ Deep-link'и с двумя query-параметрами требуют кавы�
 **P1 — закрыто 2026-11-30:**
 - [x] gossipsub: `max_transmit_size = 8 МиБ` под кадры протокола;
       `NoPeersSubscribedToTopic`/`Duplicate` не шумят, прочие ошибки видны;
-      тест `gossip_limit_covers_large_protocol_frames`.
+      тест `gossip_limit_covers_large_protocol_frames`. Кадры крупнее
+      лимита (например, `UpdShare` до 24 МБ) режутся на куски по 1 МиБ
+      (конверт `0xFF|transfer|idx|total`) и собираются на пире до проверки
+      подписи; потолки: 32 МБ на кадр, 8 частичных передач, 64 МБ буфера,
+      TTL 30 с. Тесты: `chunks::*`, `large_frame_is_sliced_and_reassembled_over_gossip`.
 - [x] webchat HTTP: лимит тела 1 МиБ до аллокации, проверка Host
       (анти-DNS-rebinding) и Origin для POST (анти-CSRF).
 - [x] Реестр: validate → durable-write (`sync_data`) → память; откат файла
