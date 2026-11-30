@@ -29,6 +29,9 @@
 /// Роя-логика: DiLoCo-расписание эпох, robust-скрининг, fork-choice.
 pub mod swarm;
 
+/// DP-бюджет: ε гауссова механизма и последовательная композиция.
+pub mod dp;
+
 /// Optimal Hydra (M4): подсети + общий federation-слой поверх DSL-канала.
 pub mod hydra;
 

@@ -81,6 +81,11 @@ pub struct SimConfig {
     /// world_seed; рой с другим сидом даёт другой знак. 0 = знак
     /// отключён (экспериментальные рои).
     pub wm_seed: u64,
+    /// Бюджет ε на узел (последовательная композиция reveal-релизов).
+    /// `INFINITY` — без ограничения (совместимость/эксперименты).
+    pub dp_budget: f32,
+    /// δ гауссова механизма (вероятность нарушения).
+    pub dp_delta: f32,
 }
 
 impl Default for SimConfig {
@@ -99,6 +104,10 @@ impl Default for SimConfig {
             blob_chunk_len: 8192,
             audit_pct: 0.10,
             wm_seed: WATERMARK_SEED,
+            // ε одного релиза при σ=0.002, Δ=4, δ=1e-5 ≈ 9.7e3; бюджет
+            // ~100 reveal-эр. Практическая приватность требует большего σ.
+            dp_budget: 1_000_000.0,
+            dp_delta: 1e-5,
         }
     }
 }
@@ -114,6 +123,10 @@ pub struct Node {
     pub last_cp: [u8; 32],
     /// сколько подделанных кадров выбрасывал этот узел
     pub rejected_frames: u32,
+    /// израсходованный ε (последовательная композиция reveal-релизов)
+    pub dp_eps_spent: f32,
+    /// число индивидуальных reveal-релизов (для отчётов/тестов)
+    pub dp_releases: u32,
     /// sim-метка отравителя
     pub byz: bool,
     /// склад кусков чек-пойнтов (torrent): manifest_id → (манифест, куски).
@@ -162,6 +175,8 @@ impl Node {
             rep: 0.0,
             last_cp: [0u8; 32],
             rejected_frames: 0,
+            dp_eps_spent: 0.0,
+            dp_releases: 0,
             byz,
             blobs: crate::blob_torrent::BlobStore::default(),
             batch_override: None,
@@ -785,8 +800,11 @@ pub fn era_publish(
         .iter()
         .filter_map(|&id| xk.get(&id).map(|k| (id as usize, k.pk)))
         .collect();
+    // ε одного индивидуального reveal-релиза (Δ = 2·max_norm: замена
+    // одного сэмпла меняет клипованную дельту не больше чем на 2·норму).
+    let dp_eps = crate::dp::gaussian_epsilon(2.0 * cfg.max_norm, cfg.sigma, cfg.dp_delta);
     let mut truths: Vec<Truth> = Vec::with_capacity(mine.len());
-    for node in mine.iter() {
+    for node in mine.iter_mut() {
         let batch = node.local_batch(64);
         let max_norm = if node.byz { 1_000_000.0 } else { cfg.max_norm };
         let rng_seed =
@@ -806,17 +824,24 @@ pub fn era_publish(
         let fx: Vec<i64> = fit.delta.iter().map(|&x| to_fx(x)).collect();
         truths.push((node.id, fit.delta.clone(), fx.clone()));
         if was_reveal {
-            let frame = sign_frame(
-                node,
-                MsgType::RobustInput,
-                Payload::RobustInput {
-                    era_id: ehash,
-                    delta: fit.delta.clone(),
-                    norm: fit.raw_norm,
-                    steps: fit.steps,
-                },
-            );
-            transport.send(CH_SHARES, node.id, None, &frame);
+            // Бюджет исчерпан — узел воздерживается от индивидуального
+            // релиза (masked-эры идут дальше через secure-agg). Молчание
+            // не раскрывает дельту; коллекторы переживут недобор.
+            if node.dp_eps_spent + dp_eps <= cfg.dp_budget {
+                node.dp_eps_spent += dp_eps;
+                node.dp_releases += 1;
+                let frame = sign_frame(
+                    node,
+                    MsgType::RobustInput,
+                    Payload::RobustInput {
+                        era_id: ehash,
+                        delta: fit.delta.clone(),
+                        norm: fit.raw_norm,
+                        steps: fit.steps,
+                    },
+                );
+                transport.send(CH_SHARES, node.id, None, &frame);
+            }
         } else {
             let sk = &xk[&node.id].sk;
             let share = client_share(node.id as usize, sk, &peers, &fx);
@@ -1690,6 +1715,29 @@ mod tests {
                 assert_eq!(r.contributors, 12);
             }
         }
+    }
+
+    /// DP-бюджет: ε одного reveal-релиза считается гауссовым механизмом;
+    /// после исчерпания бюджета узел молчит в reveal-эрах (masked идут).
+    #[test]
+    fn dp_budget_stops_individual_reveals() {
+        use crate::transport::MeshTransport;
+        let base = SimConfig { byzantine_pct: 0.0, reveal_every: 1, ..Default::default() };
+        let eps = crate::dp::gaussian_epsilon(2.0 * base.max_norm, base.sigma, base.dp_delta);
+        assert!(eps.is_finite() && eps > 1_000.0, "ε при σ=0.002: {eps}");
+        let cfg = SimConfig { dp_budget: eps * 1.5, ..base };
+        let mut nodes = vec![Node::new(0, 7, false), Node::new(1, 7, false)];
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let mut t = MeshTransport::new(2);
+        era_publish(&mut nodes, &ids, &mut t, 0, &cfg, 7);
+        assert!(nodes.iter().all(|n| n.dp_releases == 1), "первый релиз прошёл");
+        era_publish(&mut nodes, &ids, &mut t, 1, &cfg, 7);
+        assert!(
+            nodes.iter().all(|n| n.dp_releases == 1),
+            "второй релиз сверх бюджета: {:?}",
+            nodes.iter().map(|n| n.dp_releases).collect::<Vec<_>>()
+        );
+        assert!(nodes.iter().all(|n| n.dp_eps_spent <= cfg.dp_budget));
     }
 
     /// CamoMark-watermark (M4): знак вшивается KD'ом каждую эру, держится
