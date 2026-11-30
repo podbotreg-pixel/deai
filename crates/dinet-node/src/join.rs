@@ -49,8 +49,13 @@ fn tofu_learn(
         return false;
     }
     let fresh = !book.knows(&f.sender);
-    book.enroll(f.sender, nid);
-    fresh
+    // Коллизия NodeId (id занят другим ключом) — не знакомимся: иначе
+    // два ключа смешают вклады под одним роевым адресом.
+    let accepted = book.enroll(f.sender, nid);
+    if !accepted {
+        node.rejected_frames += 1;
+    }
+    fresh && accepted
 }
 
 /// Крипто-уровень TOFU: подпись поверх тела кадра ключом ИЗ `sender`.
@@ -221,8 +226,8 @@ pub fn roster_listen(
             // свой loopback: id себя знаю и без волны, НО в книгу заносим —
             // фазы эр проверяют loopback-кадры СВОЕЙ книгой (мост отражает
             // собственные публикации подписке узла)
-            if !book.knows(&f.sender) {
-                book.enroll(f.sender, Some(node.id));
+            if !book.knows(&f.sender) && !book.enroll(f.sender, Some(node.id)) {
+                node.rejected_frames += 1; // мой id уже занят чужим ключом
             }
             continue;
         }
@@ -258,8 +263,11 @@ pub fn roster_listen(
             continue;
         }
         if !book.knows(&f.sender) {
-            book.enroll(f.sender, Some(*port));
-            fresh += 1;
+            if book.enroll(f.sender, Some(*port)) {
+                fresh += 1;
+            } else {
+                node.rejected_frames += 1; // id уже занят другим ключом
+            }
         }
     }
     fresh

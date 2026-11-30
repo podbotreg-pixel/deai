@@ -239,5 +239,7 @@ cargo run -p dinet-agent --features llama --bin cua-llm -- ~/models/qwen2.5-3b-i
   KV 0600, случайная идентичность Android/keeper, инфосфера (мост живёт, пока
   жива ручка; факты реплицируются, идут в контекст с провенансом и задают темы
   web-фида), CI + MSRV 1.88 + LICENSE + межкрейтовый lock сетевых тестов,
-  DP-accountant с бюджетом на reveal-релизы. Открыты: `NodeId=u16`,
-  репутация/Sybil/PoT. Подробности — в отчёте аудита и `docs/ROADMAP.md`.
+  DP-accountant с бюджетом на reveal-релизы, отказ от второго ключа на
+  занятый `NodeId`. Открыты: полный 32-байтный `NodeId` (подбор 16-битного
+  префикса), репутация/Sybil/PoT. Подробности — в отчёте аудита и
+  `docs/ROADMAP.md`.

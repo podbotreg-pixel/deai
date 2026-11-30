@@ -210,6 +210,11 @@ pub struct PeerBook {
     pub(crate) verifiers: BTreeMap<[u8; SENDER_LEN], Box<dyn Verifier>>,
     /// sim-привязка pubkey → NodeId (v1: NodeId сам выводит из DID/DHT)
     pub(crate) nid_by_sender: BTreeMap<[u8; SENDER_LEN], NodeId>,
+    /// Обратная привязка NodeId → pubkey: один id не может принадлежать
+    /// двум ключам. Коллизия (в т.ч. подбор 16-битного префикса) не
+    /// заносится — иначе два узла давали бы вклады под одним id.
+    pub(crate) sender_by_nid: BTreeMap<NodeId, [u8; SENDER_LEN]>,
+    collisions: u32,
 }
 
 impl PeerBook {
@@ -222,18 +227,43 @@ impl PeerBook {
         PeerBook {
             verifiers: BTreeMap::new(),
             nid_by_sender: BTreeMap::new(),
+            sender_by_nid: BTreeMap::new(),
+            collisions: 0,
         }
     }
 
     /// Занести верификатор ключа. `nid` — роевой адрес, если он известен
     /// (иначе разбирается рутинг позже:belongsTo §Hello/PEX фаза J).
-    pub fn enroll(&mut self, sender: [u8; 32], nid: Option<NodeId>) {
+    /// Возврат `false` — id уже занят ДРУГИМ ключом (коллизия); ключ не
+    /// заносится, чтобы не смешивать вклады двух узлов под одним id.
+    pub fn enroll(&mut self, sender: [u8; 32], nid: Option<NodeId>) -> bool {
+        if let Some(id) = nid {
+            if let Some(owner) = self.sender_by_nid.get(&id) {
+                if *owner != sender {
+                    self.collisions += 1;
+                    return false;
+                }
+            }
+            // Ключ сменил id (PEX/повторный Hello): снимаем старую привязку.
+            if let Some(old) = self.nid_by_sender.get(&sender) {
+                if *old != id {
+                    self.sender_by_nid.remove(old);
+                }
+            }
+        }
         if let Some(v) = dinet_crypto::Ed25519Verifier::new(sender) {
             self.verifiers.insert(sender, Box::new(v));
         }
         if let Some(id) = nid {
             self.nid_by_sender.insert(sender, id);
+            self.sender_by_nid.insert(id, sender);
         }
+        true
+    }
+
+    /// Сколько раз отклоняли чужой ключ, претендующий на занятый NodeId.
+    pub fn collisions(&self) -> u32 {
+        self.collisions
     }
 
     /// Ключ уже в книге?
@@ -487,6 +517,8 @@ pub(crate) fn peer_book_ids(ids: &[NodeId]) -> PeerBook {
     let mut b = PeerBook {
         verifiers: BTreeMap::new(),
         nid_by_sender: BTreeMap::new(),
+        sender_by_nid: BTreeMap::new(),
+        collisions: 0,
     };
     for &id in ids {
         let s = Ed25519Signer::from_seed(&[id as u8; 32]);
@@ -494,6 +526,7 @@ pub(crate) fn peer_book_ids(ids: &[NodeId]) -> PeerBook {
         if let Some(v) = dinet_crypto::Ed25519Verifier::new(pub_bytes) {
             b.verifiers.insert(pub_bytes, Box::new(v));
             b.nid_by_sender.insert(pub_bytes, id);
+            b.sender_by_nid.insert(id, pub_bytes);
         }
     }
     b
@@ -1738,6 +1771,28 @@ mod tests {
             nodes.iter().map(|n| n.dp_releases).collect::<Vec<_>>()
         );
         assert!(nodes.iter().all(|n| n.dp_eps_spent <= cfg.dp_budget));
+    }
+
+    /// PeerBook: второй КЛЮЧ на занятый NodeId отвергается (иначе два
+    /// узла смешали бы вклады под одним роевым адресом); тот же ключ
+    /// может сменить id (PEX/повторный Hello) — старая привязка снимается.
+    #[test]
+    fn peer_book_rejects_duplicate_node_id() {
+        use dinet_crypto::Ed25519Signer;
+        let key_a = Ed25519Signer::from_seed(&[0xA1u8; 32]);
+        let key_b = Ed25519Signer::from_seed(&[0xB2u8; 32]);
+        let (pub_a, pub_b) = (key_a.pubkey(), key_b.pubkey());
+        let mut book = PeerBook::empty();
+        assert!(book.enroll(pub_a, Some(5)), "первый ключ на id 5 заносится");
+        assert!(!book.enroll(pub_b, Some(5)), "второй ключ на id 5 отвергнут");
+        assert_eq!(book.collisions(), 1);
+        assert_eq!(book.len(), 1, "чужой ключ не попал в книгу");
+        assert!(book.knows(&pub_a) && !book.knows(&pub_b));
+        // тот же ключ сменил id — легально, обратная привязка обновлена
+        assert!(book.enroll(pub_a, Some(6)));
+        assert_eq!(book.collisions(), 1);
+        assert!(book.enroll(pub_b, Some(5)), "id 5 освободился вместе со сменой");
+        assert_eq!(book.len(), 2);
     }
 
     /// CamoMark-watermark (M4): знак вшивается KD'ом каждую эру, держится
