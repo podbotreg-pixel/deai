@@ -43,6 +43,7 @@
 //! учится роями из Hello/PeerBook (v2: anchor-реестры и ротация ключей).
 
 use dinet_crypto::{Ed25519Signer, Ed25519Verifier, Signer, Verifier};
+use dinet_node::swarm::NodeId;
 use futures::StreamExt;
 use libp2p::gossipsub::{self, IdentTopic};
 use libp2p::mdns;
@@ -613,7 +614,7 @@ pub mod swarm_net {
     pub fn node_worker(
         id: u16,
         mut bridge: GossipBridge,
-        all_ids: Vec<u16>,
+        all_ids: Vec<NodeId>,
         bar: Arc<Barrier>,
         eras: u32,
         cfg: SimConfig,
@@ -676,7 +677,7 @@ pub mod swarm_net {
         let mut bridges = Vec::new();
         for id in 0..n as u16 {
             bridges.push(
-                GossipBridge::spawn(id, [id as u8; 32])
+                GossipBridge::spawn(NodeId::sim(id), [id as u8; 32])
                     .map_err(|e| format!("узел {id}: {e}"))?,
             );
         }
@@ -692,7 +693,8 @@ pub mod swarm_net {
         settled(1400); // graft (gossipsub heartbeat 500 мс)
 
         let cfg = SimConfig { reveal_every, ..SimConfig::default() };
-        let all_ids: Vec<u16> = (0..n as u16).collect();
+        let mut all_ids: Vec<NodeId> = (0..n as u16).map(NodeId::sim).collect();
+        all_ids.sort_unstable();
         let (tx, rx) = std::sync::mpsc::channel::<(u16, dinet_fl::toy_llm::LoRAAdapter)>();
         let mut joins = Vec::new();
         let bar = Arc::new(std::sync::Barrier::new(n));
@@ -820,13 +822,13 @@ pub mod swarm_net {
             } else {
                 quiet = 0;
             }
-            let roster = roster_now(id, &book);
+            let roster = roster_now(mine[0].id, &book);
             let complete = plan.expected.iter().all(|e| roster.contains(e));
             if quiet >= 5 && complete {
                 break;
             }
         }
-        let roster = roster_now(id, &book);
+        let roster = roster_now(mine[0].id, &book);
         bar.wait(); // заявки доехали у всех — эры стартуют синхронно
 
         let mut reg =
@@ -836,7 +838,7 @@ pub mod swarm_net {
         let mut journal: Vec<Sample> = Vec::new();
         let mut era_reports: Vec<EraReport> = Vec::new();
         for era in 0..plan.eras {
-            journal.extend(batchmaker(id, era));
+            journal.extend(batchmaker(mine[0].id, era));
             mine[0].batch_override = Some(journal.clone());
 
             let cfg = &plan.cfg;
@@ -921,13 +923,14 @@ pub mod swarm_net {
         use dinet_node::swarm::{accuracy, run_era_partition};
 
         let cfg = SimConfig { reveal_every, ..SimConfig::default() };
-        let want: Vec<NodeId> = (0..n as u16).collect();
+        let mut want: Vec<NodeId> = (0..n as u16).map(NodeId::sim).collect();
+        want.sort_unstable();
 
         // мосты: каждый узел = свой ключ (seed [id;32]) на настоящем TCP
         let mut bridges = Vec::new();
         for id in 0..n as u16 {
             bridges.push(
-                GossipBridge::spawn(id, [id as u8; 32])
+                GossipBridge::spawn(NodeId::sim(id), [id as u8; 32])
                     .map_err(|e| format!("узел {id}: {e}"))?,
             );
         }
@@ -996,7 +999,7 @@ pub mod swarm_net {
         let mut sim_journal: Vec<Vec<Sample>> = vec![Vec::new(); n];
         for era in 0..eras {
             for (i, jrnl) in sim_journal.iter_mut().enumerate() {
-                jrnl.extend(batchmaker(i as u16, era));
+                jrnl.extend(batchmaker(sim_nodes[i].id, era));
                 sim_nodes[i].batch_override = Some(jrnl.clone());
             }
             let _ = run_era_partition(&mut sim_nodes, &want, &mut mesh, era, &cfg, 2026);
@@ -1037,11 +1040,11 @@ pub mod swarm_net {
         let mean_acc_start = acc(&LoRAAdapter::lora_init(42));
 
         // ловим byz: masked-эры, где кворум аудиторов отверг подмену агрегатора
-        let byz_id = if with_byz { (n - 1) as u16 } else { u16::MAX };
+        let byz_id = if with_byz { Some(sim_nodes[n - 1].id) } else { None };
         let byz_caught_eras: Vec<u32> = (0..eras)
             .filter(|e| {
                 (*e + 1) % cfg.reveal_every != 0
-                    && dinet_node::roles::aggregator_for(&want, *e) == byz_id
+                    && Some(dinet_node::roles::aggregator_for(&want, *e)) == byz_id
                     && !outs[0].era_reports[*e as usize].masked_sum_ok
                     && outs[0].era_reports[*e as usize].audits_fail
                         > outs[0].era_reports[*e as usize].audits_pass
@@ -1271,7 +1274,7 @@ pub mod swarm_net {
     /// `max_eras` > 0 ограничивает сессию (тест); 0 — бесконечно (бинарник).
     #[allow(clippy::too_many_arguments)]
     pub fn keeper_worker(
-        id: u16,
+        id: NodeId,
         is_miner: bool,
         node_seed: [u8; 32],
         mut bridge: GossipBridge,
@@ -1286,9 +1289,14 @@ pub mod swarm_net {
         use dinet_node::swarm::run_net_era;
         use dinet_registry::RegistryLog;
 
-        let mut node = Node::new(id, 7, false);
-        node.signer = Box::new(dinet_crypto::Ed25519Signer::from_seed(&node_seed));
-        let mut mine = vec![node];
+        // Ключ, адрес и X25519-секрет — из ОДНОГО seed смотрителя.
+        let mut mine = vec![Node::with_seed(node_seed, 7, false)];
+        if mine[0].id != id {
+            return Err(format!(
+                "смотритель {id}: seed даёт адрес {}, ожидался {id}",
+                mine[0].id
+            ));
+        }
         // порог реестра от МИНИМАЛЬНОГО состава: переживает рост роя —
         // старые записи с меньшим кворумом не бракуются при перечитывании
         let mut reg = RegistryLog::open(reg_path, dinet_node::registry_phase::notary_min(3))
@@ -1304,7 +1312,7 @@ pub mod swarm_net {
             // волна между эрами: состав мог измениться
             let mut book = PeerBook::empty();
             wave_until_quiet(&mut mine, &mut book, &mut bridge, 10, 60);
-            let roster = roster_now(id, &book);
+            let roster = roster_now(mine[0].id, &book);
             if roster.len() < 3 {
                 settled(700);
                 continue;
@@ -1313,7 +1321,7 @@ pub mod swarm_net {
             let (era_n, miner) = if is_miner {
                 let e = era_next;
                 era_next += 1;
-                (e, 0)
+                (e, mine[0].id)
             } else {
                 match wait_invite_budget(&mut mine, &roster, &mut bridge, done, 350, false) {
                     Some(x) => x,
@@ -1391,7 +1399,7 @@ pub mod swarm_net {
                 break;
             }
         }
-        let roster = roster_now(id, &book);
+        let roster = roster_now(mine[0].id, &book);
         mine[0].book = std::mem::take(&mut book); // фазы/приглашения декодят книгой узла
     
         // --- реестр клиента на диске (кворум печатей от состава волны)
@@ -1410,12 +1418,12 @@ pub mod swarm_net {
             // материал: узел копит журнал тем же темпом, что client_worker;
             // пустой узел несёт 0-журнал всегда (0-дельта)
             if !empty {
-                journal.extend(batchmaker(id, era));
+                journal.extend(batchmaker(mine[0].id, era));
                 mine[0].batch_override = Some(journal.clone());
             }
             // минёр (id 0) стартует эры сам; прочие ждут приглашения
             let (era_n, miner) = if id == 0 {
-                (era, 0)
+                (era, mine[0].id)
             } else {
                 wait_invite(&mut mine, &roster, &mut bridge, done)
             };
@@ -1462,7 +1470,10 @@ pub mod swarm_net {
         // мосты: каждый узел = свой ключ (seed [id;32]) на настоящем TCP
         let mut bridges = Vec::new();
         for id in 0..n as u16 {
-            bridges.push(GossipBridge::spawn(id, [id as u8; 32]).map_err(|e| format!("узел {id}: {e}"))?);
+            bridges.push(
+                GossipBridge::spawn(NodeId::sim(id), [id as u8; 32])
+                    .map_err(|e| format!("узел {id}: {e}"))?,
+            );
         }
         for i in 0..n {
             for j in 0..n {
@@ -1507,7 +1518,8 @@ pub mod swarm_net {
         outs.sort_by_key(|o| o.id);
     
         // Состав: волна дала один отсортированный список у всех
-        let want: Vec<NodeId> = (0..n as u16).collect();
+        let mut want: Vec<NodeId> = (0..n as u16).map(NodeId::sim).collect();
+        want.sort_unstable();
         for o in &outs {
             if o.roster != want {
                 return Err(format!("узел {}: состав {:?} ≠ ожидаемого {want:?}", o.id, o.roster));
@@ -1581,17 +1593,18 @@ fn try_any(handles: &mut [NodeHandle]) -> Option<(usize, NodeEvent)> {
 //
 // Реализует dinet_node::transport::Transport — фазы эр (publish/vote/tally) работают
 // БЕЗ ИЗМЕНЕНИЙ поверх TCP+Noise+Yamux+gossipsub. Роутинг как у файлового
-// спула: тема `dinet/v0/{ch}/all` (broadcast) и `dinet/v0/{ch}/t{to}`
-// (адресная). Loopback: mesh-семантика «свой кадр кладётся себе в инбокс»
-// воспроизводится мостом (иначе pairwise-маски secure_agg не отменятся).
-// Один мост = сетевое окно ОДНОГО узла (seed [id;32]).
+// спула: тема `dinet/v0/{ch}/all` (broadcast) и `dinet/v0/{ch}/t{to.hex()}`
+// (адресная, полный 32-байтный pubkey без коллизий префикса). Loopback:
+// mesh-семантика «свой кадр кладётся себе в инбокс» воспроизводится мостом
+// (иначе pairwise-маски secure_agg не отменятся).
+// Один мост = сетевое окно ОДНОГО узла (seed → pubkey = NodeId).
 // ---------------------------------------------------------------------------
 
-/// Правило темы: `dinet/v0/{ch}/all` или `dinet/v0/{ch}/t{to}`.
-fn topic_name(ch: u8, to: Option<u16>) -> String {
+/// Правило темы: `dinet/v0/{ch}/all` или `dinet/v0/{ch}/t{to.hex()}`.
+fn topic_name(ch: u8, to: Option<NodeId>) -> String {
     match to {
         None => format!("{TOPIC_BASE}/{ch}/all"),
-        Some(t) => format!("{TOPIC_BASE}/{ch}/t{t}"),
+        Some(t) => format!("{TOPIC_BASE}/{ch}/t{}", t.hex()),
     }
 }
 
@@ -1628,7 +1641,7 @@ fn topic_channel(name: &gossipsub::TopicHash) -> Option<u8> {
 enum BridgeCmd {
     Dial(Multiaddr),
     /// Опубликовать кадр в тему канала (to = адресный направляет).
-    Publish { ch: u8, to: Option<u16>, bytes: Vec<u8> },
+    Publish { ch: u8, to: Option<NodeId>, bytes: Vec<u8> },
 }
 
 pub struct GossipBridge {
@@ -1646,14 +1659,16 @@ const TOPIC_BASE: &str = "dinet/v0";
 
 impl GossipBridge {
     /// Поднять сетевой поток узла; BLOCKS до готовности адреса (≤5 с).
-    /// Подписки: `all` и `t{me}` по всем трём каналам эры.
-    pub fn spawn(me: u16, seed: [u8; 32]) -> Result<GossipBridge, String> {
+    /// Подписки: `all` и `t{me.hex()}` по всем каналам моста.
+    /// `me` обязан совпадать с pubkey ключа из `seed` (иначе кадры узла
+    /// подписаны не тем адресом, на который он подписан слушать).
+    pub fn spawn(me: NodeId, seed: [u8; 32]) -> Result<GossipBridge, String> {
         Self::spawn_on(me, seed, "/ip4/127.0.0.1/tcp/0")
     }
 
     /// То же с ЯВНЫМ адресом слушателя (смотритель роя держит постоянный
     /// порт, чтобы внешние клиенты — телефон — могли dial'ить по адресу).
-    pub fn spawn_on(me: u16, seed: [u8; 32], listen: &str) -> Result<GossipBridge, String> {
+    pub fn spawn_on(me: NodeId, seed: [u8; 32], listen: &str) -> Result<GossipBridge, String> {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<BridgeCmd>();
         let queues: Vec<Arc<StdMutex<Vec<InFrame>>>> =
             (0..CH_N).map(|_| Arc::new(StdMutex::new(Vec::new()))).collect();
@@ -1663,8 +1678,8 @@ impl GossipBridge {
         let r = ready.clone();
         let listen = listen.to_string();
         std::thread::Builder::new()
-            .name(format!("dineth-{me}"))
-            .spawn(move || gossip_node_thread(seed, &listen, cmd_rx, q, r))
+            .name(format!("dineth-{:04x}", me.short()))
+            .spawn(move || gossip_node_thread(me, seed, &listen, cmd_rx, q, r))
             .map_err(|e| format!("thread: {e}"))?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1692,8 +1707,8 @@ impl GossipBridge {
         Ok(())
     }
 
-    /// Дождаться опорожнения команд (для вмешательства драйвера — опция).
-    pub fn send_frame(&self, ch: u8, to: Option<u16>, bytes: Vec<u8>) {
+    /// Опубликовать готовый подписанный кадр (to = полный адрес получателя).
+    pub fn send_frame(&self, ch: u8, to: Option<NodeId>, bytes: Vec<u8>) {
         let _ = self.cmd_tx.send(BridgeCmd::Publish { ch, to, bytes });
     }
 
@@ -1716,14 +1731,14 @@ pub struct GossipLink {
 }
 
 impl dinet_node::transport::Transport for GossipLink {
-    fn send(&mut self, ch: u8, _from: u16, to: Option<u16>, frame: &[u8]) {
+    fn send(&mut self, ch: u8, _from: NodeId, to: Option<NodeId>, frame: &[u8]) {
         // NB: без loopback-копии как у моста — клиентские тики (infosync/
         // lorasync) СВОИ кадры и так пропускают, а эхо своей публикации
         // придёт из сети (gossipsub доставляет своё, если подписаны).
         let _ = self.cmd_tx.send(BridgeCmd::Publish { ch, to, bytes: frame.to_vec() });
     }
 
-    fn collect(&mut self, ch: u8, _me: u16) -> Vec<Vec<u8>> {
+    fn collect(&mut self, ch: u8, _me: NodeId) -> Vec<Vec<u8>> {
         self.queues[usize::from(ch)]
             .lock()
             .expect("queue")
@@ -1735,6 +1750,7 @@ impl dinet_node::transport::Transport for GossipLink {
 
 /// Тело сетевого потока моста (own tokio-рантайм на своей ните).
 fn gossip_node_thread(
+    me: NodeId,
     seed: [u8; 32],
     listen: &str,
     cmd_rx: std_mpsc::Receiver<BridgeCmd>,
@@ -1750,7 +1766,13 @@ fn gossip_node_thread(
     };
     rt.block_on(async move {
         let me_pub = Ed25519Signer::from_seed(&seed).pubkey();
-        let me_id = u16::from_be_bytes([me_pub[0], me_pub[1]]);
+        if NodeId::from_pubkey(&me_pub) != me {
+            eprintln!(
+                "[bridge] адрес {me} не совпадает с ключом seed ({}); мост не поднят",
+                NodeId::from_pubkey(&me_pub)
+            );
+            return;
+        }
         let (mut swarm, peer_id_of) = match build_swarm(seed) {
             Ok(s) => s,
             Err(e) => {
@@ -1769,9 +1791,9 @@ fn gossip_node_thread(
             eprintln!("[bridge] listen не поднялся ({listen})");
             return;
         }
-        // Подписки: все три канала, all + адресный (свой).
+        // Подписки: все каналы моста, all + адресный (свой полный id).
         for ch in 0..CH_N as u8 {
-            for sub in ["all".to_string(), format!("t{me_id}")] {
+            for sub in ["all".to_string(), format!("t{}", me.hex())] {
                 let t = gossipsub::IdentTopic::new(format!("{TOPIC_BASE}/{ch}/{sub}"));
                 if !swarm.behaviour_mut().gossip.subscribe(&t).unwrap_or(false) {
                     eprintln!("[bridge] подписка {t} не прошла");
@@ -1867,7 +1889,7 @@ fn gossip_node_thread(
 impl dinet_node::transport::Transport for GossipBridge {
     /// Роутинг спула: to=None → тема all (и loopback себе; в mesh своя
     /// публикация попадает в инбокс — иначе маски не отменятся).
-    fn send(&mut self, ch: u8, _from: u16, to: Option<u16>, frame: &[u8]) {
+    fn send(&mut self, ch: u8, _from: NodeId, to: Option<NodeId>, frame: &[u8]) {
         // loopback: собственное окно всегда видит свою публикацию
         if let Some(f) = verify_frame(frame, self.peer) {
             if let Some(q) = self.queues.get(usize::from(ch)) {
@@ -1879,7 +1901,7 @@ impl dinet_node::transport::Transport for GossipBridge {
 
     /// Отдать сырые wire-байты канала (фазы сами декодируют и проверяют
     /// подпись через PeerBook — мост уже отсёк мусор, но контракт честный).
-    fn collect(&mut self, ch: u8, _me: u16) -> Vec<Vec<u8>> {
+    fn collect(&mut self, ch: u8, _me: NodeId) -> Vec<Vec<u8>> {
         self.queues[usize::from(ch)]
             .lock()
             .expect("queue")
@@ -1916,6 +1938,26 @@ mod tests {
     use super::*;
     use dinet_fl::toy_llm::toy_world::honesty_batch;
     use dinet_node::swarm::{Node, NodeId, PeerBook, SimConfig};
+
+    /// Полный адрес ключа из seed (тот же вывод, что у моста/узла).
+    fn nid(seed: [u8; 32]) -> NodeId {
+        NodeId::from_pubkey(&Ed25519Signer::from_seed(&seed).pubkey())
+    }
+
+    /// Sim-состав 0..n в каноническом (лексикографическом) порядке.
+    fn sim_roster(n: u16) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = (0..n).map(NodeId::sim).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Детерминированный сид батча от полного адреса и эры (без overflow).
+    fn batch_seed(id: NodeId, era: u32) -> u64 {
+        5_000u64
+            .wrapping_add(id.hash_u64().wrapping_mul(97))
+            .wrapping_add(u64::from(era) * 131)
+            .wrapping_add(409)
+    }
 
     // Все тесты модуля поднимают РЕАЛЬНЫЕ мосты (loopback-порты + mdns).
     // Параллельный запуск ломает roster/Hello волну соседнего теста —
@@ -1961,12 +2003,14 @@ mod tests {
     #[test]
     fn p2p_client_eras_compose_ledger_bit_identical() {
         let _net = dinet_testkit::lock_net();
-        let bm: swarm_net::BatchMaker =
-            Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
+        let bm: swarm_net::BatchMaker = Arc::new(|id, era| {
+            honesty_batch(40, batch_seed(id, era))
+        });
         let run = swarm_net::run_network_client_eras(4, 3, 3, false, bm, true)
             .expect("клиент-эры поверх TCP");
+        let want = sim_roster(4);
         for r in &run.rosters {
-            assert_eq!(r, &vec![0, 1, 2, 3], "состав не сошёлся");
+            assert_eq!(r, &want, "состав не сошёлся");
         }
         assert!(run.ledgers.iter().all(|l| l.len() == 1), "один reveal — одна запись");
         let (a0, a1) = (run.mean_acc_start, run.mean_acc_end);
@@ -1985,21 +2029,31 @@ mod tests {
     #[test]
     fn p2p_byz_aggregator_caught_over_real_network() {
         let _net = dinet_testkit::lock_net();
-        let bm: swarm_net::BatchMaker =
-            Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
+        let bm: swarm_net::BatchMaker = Arc::new(|id, era| {
+            honesty_batch(40, batch_seed(id, era))
+        });
         let run = swarm_net::run_network_client_eras(4, 4, 99, true, bm, true)
             .expect("byz-рой поверх TCP");
+        // Ротация идёт по лексикографическому порядку pubkey: byz-эру
+        // вычисляем из roles, а не хардкодим номер.
+        let want = sim_roster(4);
+        let byz_id = NodeId::sim(3);
+        let byz_eras: Vec<u32> = (0..4)
+            .filter(|e| dinet_node::roles::aggregator_for(&want, *e) == byz_id)
+            .collect();
+        assert!(!byz_eras.is_empty(), "byz обязан хоть раз быть агрегатором");
         assert_eq!(
-            run.byz_caught_eras,
-            vec![3u32],
-            "byz агрегатором побывает ровно в свою эру (ротация)"
+            run.byz_caught_eras, byz_eras,
+            "byz агрегатором пойман ровно в свои эры (ротация)"
         );
         for reports_of in &run.reports {
-            let r = reports_of.iter().find(|r| r.era == 3).expect("эра 3 в отчётах");
-            assert!(
-                !r.masked_sum_ok && r.audits_fail > r.audits_pass,
-                "byz-агрегатор не пойман поверх сети: {r:?}"
-            );
+            for &era in &byz_eras {
+                let r = reports_of.iter().find(|r| r.era == era).expect("эра в отчётах");
+                assert!(
+                    !r.masked_sum_ok && r.audits_fail > r.audits_pass,
+                    "byz-агрегатор не пойман поверх сети: {r:?}"
+                );
+            }
         }
         assert!(
             run.ledgers.iter().all(|l| l.is_empty()),
@@ -2016,8 +2070,9 @@ mod tests {
     #[test]
     fn dsl_distill_over_real_network() {
         let _net = dinet_testkit::lock_net();
-        let bm: swarm_net::BatchMaker =
-            Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
+        let bm: swarm_net::BatchMaker = Arc::new(|id, era| {
+            honesty_batch(40, batch_seed(id, era))
+        });
         let run = swarm_net::run_network_client_eras(4, 4, 3, true, bm, true)
             .expect("DSL-рой поверх TCP");
         assert!(
@@ -2039,20 +2094,21 @@ mod tests {
     fn p2p_channel10_routes_between_bridges() {
         let _net = dinet_testkit::lock_net();
         use dinet_node::transport::Transport as _;
-        let mut b0 = GossipBridge::spawn(0, [0u8; 32]).expect("мост 0");
-        let mut b1 = GossipBridge::spawn(1, [1u8; 32]).expect("мост 1");
+        let (id0, id1) = (nid([0u8; 32]), nid([1u8; 32]));
+        let mut b0 = GossipBridge::spawn(id0, [0u8; 32]).expect("мост 0");
+        let mut b1 = GossipBridge::spawn(id1, [1u8; 32]).expect("мост 1");
         let a1 = b1.addr.clone().unwrap();
         b0.dial(a1);
         std::thread::sleep(std::time::Duration::from_millis(1600));
         let frame = signed_frame_bytes(
             &Ed25519Signer::from_seed(&[0u8; 32]),
             dinet_proto::MsgType::EraBar,
-            dinet_proto::Payload::EraBar { era_id: [7u8; 32], phase: 0 },
+            dinet_proto::Payload::EraBar { era: 7, miner: id0.0, phase: 0 },
         )
         .expect("кадр");
-        b0.send(10, 0, None, &frame);
+        b0.send(10, id0, None, &frame);
         std::thread::sleep(std::time::Duration::from_millis(400));
-        let got = b1.collect(10, 1);
+        let got = b1.collect(10, id1);
         assert!(!got.is_empty(), "бар канала 10 не долетел до пира");
     }
 
@@ -2063,14 +2119,17 @@ mod tests {
     fn info_channel_routes_through_relay_bridge() {
         let _net = dinet_testkit::lock_net();
         use dinet_node::transport::{Transport as _, CH_INFO};
-        let mut b = GossipBridge::spawn(12, [0x52u8; 32]).expect("мост B");
-        let relay = GossipBridge::spawn(13, [0x53u8; 32]).expect("мост C");
+        let seed_b = [0x52u8; 32];
+        let seed_c = [0x53u8; 32];
+        let mut b = GossipBridge::spawn(nid(seed_b), seed_b).expect("мост B");
+        let relay = GossipBridge::spawn(nid(seed_c), seed_c).expect("мост C");
         let ra = relay.addr.clone().unwrap();
-        let a = GossipBridge::spawn(11, [0x51u8; 32]).expect("мост A");
+        let seed_a = [0x51u8; 32];
+        let a = GossipBridge::spawn(nid(seed_a), seed_a).expect("мост A");
         a.dial(ra.clone());
         b.dial(ra);
         std::thread::sleep(std::time::Duration::from_millis(1600));
-        let key = Ed25519Signer::from_seed(&[0x51u8; 32]);
+        let key = Ed25519Signer::from_seed(&seed_a);
         let frame = signed_frame_bytes(
             &key,
             dinet_proto::MsgType::InfoAnnounce,
@@ -2085,7 +2144,7 @@ mod tests {
         a.send_frame(CH_INFO, None, frame);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if !b.collect(CH_INFO, 12).is_empty() {
+            if !b.collect(CH_INFO, nid(seed_b)).is_empty() {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -2100,11 +2159,13 @@ mod tests {
     fn large_frame_is_sliced_and_reassembled_over_gossip() {
         let _net = dinet_testkit::lock_net();
         use dinet_node::transport::{Transport as _, CH_SHARES};
-        let a = GossipBridge::spawn(21, [0x61u8; 32]).expect("мост A");
-        let mut b = GossipBridge::spawn(22, [0x62u8; 32]).expect("мост B");
+        let seed_a = [0x61u8; 32];
+        let seed_b = [0x62u8; 32];
+        let a = GossipBridge::spawn(nid(seed_a), seed_a).expect("мост A");
+        let mut b = GossipBridge::spawn(nid(seed_b), seed_b).expect("мост B");
         b.dial(a.addr.clone().expect("адрес A"));
         std::thread::sleep(std::time::Duration::from_millis(1600));
-        let key = Ed25519Signer::from_seed(&[0x61u8; 32]);
+        let key = Ed25519Signer::from_seed(&seed_a);
         let share = vec![0xABu8; MAX_GOSSIP_FRAME + 256 * 1024];
         let frame = signed_frame_bytes(
             &key,
@@ -2121,7 +2182,7 @@ mod tests {
         a.send_frame(CH_SHARES, None, frame);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
-            let got = b.collect(CH_SHARES, 22);
+            let got = b.collect(CH_SHARES, nid(seed_b));
             if let Some(raw) = got.first() {
                 let f = dinet_proto::Frame::decode(raw).expect("собранный кадр декодируется");
                 match f.payload {
@@ -2144,12 +2205,14 @@ mod tests {
     #[test]
     fn p2p_net_era_no_os_barrier_invite_join() {
         let _net = dinet_testkit::lock_net();
-        let bm: swarm_net::BatchMaker =
-            Arc::new(|id, era| honesty_batch(40, 5_000 + id as u64 * 97 + era as u64 * 131 + 409));
+        let bm: swarm_net::BatchMaker = Arc::new(|id, era| {
+            honesty_batch(40, batch_seed(id, era))
+        });
         let run = swarm_net::run_client_eras_netbar(3, 4, 3, bm, true)
             .expect("клиент-эры на сетевых барах");
+        let want = sim_roster(3);
         for r in &run.rosters {
-            assert_eq!(r, &vec![0, 1, 2], "состав не сошёлся");
+            assert_eq!(r, &want, "состав не сошёлся");
         }
         assert!(run.ledgers.iter().all(|l| l.len() == 1), "один reveal — одна запись");
         assert!(run.mean_acc_end >= 0.3, "рой обязан учиться",);
@@ -2181,8 +2244,15 @@ mod tests {
         let mut bridges = Vec::new();
         for id in [0u16, 1, 2, 7] {
             let seed = [0x40u8.wrapping_add(id as u8); 32];
-            bridges.push(GossipBridge::spawn(id, seed).expect("мост"));
+            bridges.push(GossipBridge::spawn(nid(seed), seed).expect("мост"));
         }
+        // Полные адреса участников — из их seed (не 16-битные метки).
+        let seed_of = |id: u16| [0x40u8.wrapping_add(id as u8); 32];
+        let mut want3: Vec<NodeId> = (0..3u16).map(|i| nid(seed_of(i))).collect();
+        want3.sort_unstable();
+        let mut want4 = want3.clone();
+        want4.push(nid(seed_of(7)));
+        want4.sort_unstable();
         // смотрители связаны между собой; новичок подключается ко всем
         for i in 0..3 {
             for j in 0..3 {
@@ -2207,11 +2277,12 @@ mod tests {
             let reg = dir.join(format!("r{id}.dlog"));
             let txc = tx.clone();
             let cfg2 = cfg;
+            let seed = seed_of(id);
             std::thread::spawn(move || {
                 let out = swarm_net::keeper_worker(
-                    id,
+                    nid(seed),
                     id == 0,
-                    [id as u8; 32],
+                    seed,
                     b,
                     &reg,
                     cfg2,
@@ -2229,8 +2300,9 @@ mod tests {
         let jb = bridges.remove(0);
         let jreg = dir.join("r7.dlog");
         let txc = tx.clone();
+        let jseed = seed_of(7);
         std::thread::spawn(move || {
-            let res = joiner_run(7u16, jb, &jreg, &cfg);
+            let res = joiner_run(nid(jseed), jseed, jb, &jreg, &cfg);
             let _ = txc.send((7, res));
         });
 
@@ -2251,7 +2323,7 @@ mod tests {
         let joined = joiner.expect("новичок обязан войти в рой");
         assert!(!joined.is_empty(), "новичок не участвовал ни в одной эре");
         for (era, roster) in &joined {
-            assert_eq!(roster, &vec![0, 1, 2, 7], "состав эры {era} у новичка");
+            assert_eq!(roster, &want4, "состав эры {era} у новичка");
         }
         // у смотрителей состав из тех же двух значений: [0,1,2] или
         // [0,1,2,7] — рой ЖИВЁТ: новичок входит между эрами и выходит
@@ -2261,7 +2333,7 @@ mod tests {
         for (id, eras) in &keepers {
             for (era, roster) in eras {
                 assert!(
-                    roster == &vec![0, 1, 2] || roster == &vec![0, 1, 2, 7],
+                    roster == &want3 || roster == &want4,
                     "смотритель {id}: эра {era} состав {roster:?}"
                 );
             }
@@ -2282,7 +2354,8 @@ mod tests {
     /// эр через `client_join_session` до чек-пойнта REVEAL/лимита. Свой
     /// батч и свой реестр-файл.
     fn joiner_run(
-        id: u16,
+        id: NodeId,
+        seed: [u8; 32],
         mut bridge: GossipBridge,
         reg_path: &std::path::Path,
         cfg: &SimConfig,
@@ -2290,11 +2363,12 @@ mod tests {
         use dinet_node::registry_phase::notary_min;
         use dinet_registry::RegistryLog;
 
-        let mut mine = vec![Node::new(id, 7, false)];
+        let mut mine = vec![Node::with_seed(seed, 7, false)];
+        assert_eq!(mine[0].id, id, "seed новичка не совпал с адресом");
         let mut reg = RegistryLog::open(reg_path, notary_min(3))
             .map_err(|e| format!("реестр: {e}"))?;
         let mut book = PeerBook::empty();
-        let batch = honesty_batch(40, 9_000 + id as u64);
+        let batch = honesty_batch(40, 9_000 + id.hash_u64());
         let session = swarm_net::client_join_session(
             &mut mine,
             &mut book,

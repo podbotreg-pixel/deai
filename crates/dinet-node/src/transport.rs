@@ -62,13 +62,13 @@ impl MeshTransport {
     pub fn new(size: usize) -> MeshTransport {
         let mut inboxes = BTreeMap::new();
         for i in 0..size {
-            inboxes.insert(i as NodeId, Vec::new());
+            inboxes.insert(NodeId::sim(i as u16), Vec::new());
         }
         MeshTransport { inboxes }
     }
 
-    /// Mesh с произвольными id узлов (v1-ключи: id из первых байт pubkey,
-    /// не 0..N — клиенты с настоящими ключами не обязаны быть смежными).
+    /// Mesh с произвольными полными id узлов (реальные pubkey-адреса
+    /// не обязаны быть смежными 0..N).
     pub fn with_ids(ids: &[NodeId]) -> MeshTransport {
         let mut inboxes = BTreeMap::new();
         for &i in ids {
@@ -122,13 +122,14 @@ pub struct FileSpool {
     pub dir: PathBuf,
 }
 
-/// Сигнатура имени: `c{ch}-{to:03|all}-{from:03}-{seq}.wif`
+/// Сигнатура имени: `c{ch}-{to:64hex|all}-{from:64hex}-{seq}.wif`.
+/// Полный id в имени — адрес без коллизий 16-битного префикса.
 fn fname(ch: u8, to: Option<NodeId>, from: NodeId, seq: usize) -> String {
     let to_s = match to {
-        Some(t) => format!("{t:03}"),
+        Some(t) => t.hex(),
         None => "all".to_string(),
     };
-    format!("c{}-{}-{}-{:06}.wif", ch, to_s, from, seq)
+    format!("c{}-{}-{}-{:06}.wif", ch, to_s, from.hex(), seq)
 }
 
 impl FileSpool {
@@ -141,10 +142,10 @@ impl FileSpool {
     fn next_seq(&self, ch: u8, to: Option<NodeId>, from: NodeId) -> std::io::Result<usize> {
         let prefix = {
             let to_s = match to {
-                Some(t) => format!("{t:03}"),
+                Some(t) => t.hex(),
                 None => "all".to_string(),
             };
-            format!("c{}-{}-{}-", ch, to_s, from)
+            format!("c{}-{}-{}-", ch, to_s, from.hex())
         };
         let mut max = 0usize;
         for entry in std::fs::read_dir(&self.dir)? {
@@ -182,7 +183,7 @@ impl Transport for FileSpool {
             }
             // broadcast (all-) читаются всеми и НЕ удаляются при collect —
             // их убирает `sweep` (иначе первый читатель крадёт кадр у остальных).
-            let targeted = name.starts_with(&format!("c{}-{:03}-", ch, me));
+            let targeted = name.starts_with(&format!("c{}-{}-", ch, me.hex()));
             let broadcast = name.starts_with(&format!("c{}-all-", ch));
             if !targeted && !broadcast {
                 continue;
@@ -219,34 +220,36 @@ mod tests {
     #[test]
     fn mesh_broadcast_and_targeted() {
         let mut m = MeshTransport::new(3);
-        m.send(CH_SHARES, 0, None, b"hello-all");
-        m.send(CH_SHARES, 0, Some(2), b"hello-2");
-        assert_eq!(m.collect(CH_SHARES, 1), vec![b"hello-all".to_vec()]);
+        m.send(CH_SHARES, NodeId::sim(0), None, b"hello-all");
+        m.send(CH_SHARES, NodeId::sim(0), Some(NodeId::sim(2)), b"hello-2");
+        assert_eq!(m.collect(CH_SHARES, NodeId::sim(1)), vec![b"hello-all".to_vec()]);
         assert_eq!(
-            m.collect(CH_SHARES, 2),
+            m.collect(CH_SHARES, NodeId::sim(2)),
             vec![b"hello-all".to_vec(), b"hello-2".to_vec()]
         );
-        assert!(m.collect(CH_SHARES, 1).is_empty(), "drain после collect");
+        assert!(m.collect(CH_SHARES, NodeId::sim(1)).is_empty(), "drain после collect");
     }
 
     #[test]
     fn mesh_with_ids_arbitrary_node_keys() {
-        // v1-ключи: id = из pubkey, например 17 005 и 42 000
-        let mut m = MeshTransport::with_ids(&[17_005, 42_000]);
-        m.send(CH_SHARES, 17_005, None, b"sync");
-        m.send(CH_SHARES, 17_005, Some(42_000), b"direct");
-        assert_eq!(m.collect(CH_SHARES, 42_000), vec![b"sync".to_vec(), b"direct".to_vec()]);
-        assert_eq!(m.collect(CH_SHARES, 17_005), vec![b"sync".to_vec()]);
-        assert!(m.collect(CH_SHARES, 4242).is_empty(), "чужого inboxa нет");
+        // полные id: адреса не обязаны быть смежными 0..N
+        let a = NodeId::sim(17_005);
+        let b = NodeId::sim(42_000);
+        let mut m = MeshTransport::with_ids(&[a, b]);
+        m.send(CH_SHARES, a, None, b"sync");
+        m.send(CH_SHARES, a, Some(b), b"direct");
+        assert_eq!(m.collect(CH_SHARES, b), vec![b"sync".to_vec(), b"direct".to_vec()]);
+        assert_eq!(m.collect(CH_SHARES, a), vec![b"sync".to_vec()]);
+        assert!(m.collect(CH_SHARES, NodeId::sim(4242)).is_empty(), "чужого inboxa нет");
     }
 
     #[test]
     fn mesh_channels_isolated() {
         let mut m = MeshTransport::new(2);
-        m.send(CH_VOTES, 0, None, b"v");
+        m.send(CH_VOTES, NodeId::sim(0), None, b"v");
         // запрашиваем не тот канал — кадр НЕ теряется, остаётся в инбоксе
-        assert!(m.collect(CH_SHARES, 1).is_empty());
-        assert_eq!(m.collect(CH_VOTES, 1), vec![b"v".to_vec()]);
+        assert!(m.collect(CH_SHARES, NodeId::sim(1)).is_empty());
+        assert_eq!(m.collect(CH_VOTES, NodeId::sim(1)), vec![b"v".to_vec()]);
     }
 
     #[test]
@@ -255,24 +258,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = FileSpool::new(&dir).unwrap();
         let mut b = FileSpool::new(&dir).unwrap();
-        a.send(CH_SHARES, 0, None, b"frame-1");
-        a.send(CH_SHARES, 0, Some(1), b"frame-2");
-        a.send(CH_VOTES, 0, None, b"vote");
+        let (n0, n1, n2) = (NodeId::sim(0), NodeId::sim(1), NodeId::sim(2));
+        a.send(CH_SHARES, n0, None, b"frame-1");
+        a.send(CH_SHARES, n0, Some(n1), b"frame-2");
+        a.send(CH_VOTES, n0, None, b"vote");
         // другой отправитель в тот же канал — номера seq независимы
-        a.send(CH_SHARES, 2, None, b"peer2");
-        let got = b.collect(CH_SHARES, 1);
+        a.send(CH_SHARES, n2, None, b"peer2");
+        let got = b.collect(CH_SHARES, n1);
         let texts: Vec<&[u8]> = got.iter().map(|v| v.as_slice()).collect();
         assert!(texts.contains(&b"frame-1".as_slice()));
         assert!(texts.contains(&b"frame-2".as_slice()));
         assert!(texts.contains(&b"peer2".as_slice()));
         assert!(!got.iter().any(|v| v == &b"vote".to_vec()), "канал votes изолирован");
         // targeted-кадры поглощены; broadcast (all-) остаются до sweep
-        let got2 = b.collect(CH_SHARES, 1);
+        let got2 = b.collect(CH_SHARES, n1);
         assert!(got2.iter().any(|v| *v == b"frame-1".to_vec()), "broadcast пере-читывается");
         assert!(!got2.iter().any(|v| *v == b"frame-2".to_vec()), "targeted поглощён");
         a.sweep(CH_SHARES);
         // votes ждут узел 1
-        assert_eq!(b.collect(CH_VOTES, 1), vec![b"vote".to_vec()]);
+        assert_eq!(b.collect(CH_VOTES, n1), vec![b"vote".to_vec()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

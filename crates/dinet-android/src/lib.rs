@@ -32,12 +32,12 @@ use dinet_chat::{ChatSession, ToyChatModel};
 use dinet_client::{pair_to_sample, pairs_to_batch};
 use dinet_fl::toy_llm::{LoRAAdapter, ToyModel};
 use dinet_memory::kv::KvStore;
-use dinet_node::swarm::{run_era_partition, Node, SimConfig};
+use dinet_node::swarm::{run_era_partition, Node, NodeId, SimConfig};
 use dinet_node::transport::MeshTransport;
 
-/// id телефонного узла больше не константа: он выводится из случайного
-/// личного seed (первые 2 байта pubkey), как в webchat. Иначе все телефоны
-/// подписывали бы одним известным ключом `[7;32]`.
+/// id телефонного узла больше не константа: это ПОЛНЫЙ ed25519-pubkey из
+/// случайного личного seed, как в webchat. Иначе все телефоны подписывали
+/// бы одним известным ключом `[7;32]`.
 ///
 /// Сид ToyWorld роя: 7 — как во всём DI-NET (webchat/спулы/клиенты).
 const WORLD_SEED: u64 = 7;
@@ -54,7 +54,7 @@ const P_PEERS: &str = "рой:peers";
 /// эрами, переживает рестарты; в чек-пойнт роя НЕ входит (вклад —
 /// carrier-логиты, DSL).
 const P_PROXY: &str = "рой:proxy";
-/// KV-ключ: последний состав роя (u16 little-endian подряд, отсортирован)
+/// KV-ключ: последний состав роя (32-байтные NodeId подряд, отсортирован)
 /// — пишет probe/сетевой вклад после волны; читает `swarm_stats`
 /// (экран «Рой»).
 const P_LAST_ROSTER: &str = "рой:last_roster";
@@ -143,11 +143,8 @@ impl PhoneCore {
                 s
             }
         };
-        let node_key = dinet_crypto::Ed25519Signer::from_seed(&node_seed);
-        let node_pub = node_key.pubkey();
-        let node_id = u16::from_be_bytes([node_pub[0], node_pub[1]]);
-        let mut node = Node::new(node_id, WORLD_SEED, false);
-        node.signer = Box::new(node_key); // личная подпись вместо sim-вывода
+        // Ключ, адрес (pubkey) и X25519-секрет — из ОДНОГО личного seed.
+        let mut node = Node::with_seed(node_seed, WORLD_SEED, false);
         if let Some(ab) = kv.get("рой:adapter") {
             if let Some(vals) = kv_f32_back(&ab) {
                 if vals.len() == LoRAAdapter::num_params() {
@@ -238,8 +235,10 @@ impl PhoneCore {
         let cfg = SimConfig::default();
         // PeerBook не Clone: на время фаз подменяем узел заглушкой
         // (id тот же) — точно как в webchat era_tick.
-        let nid = self.node.id;
-        let mut node = std::mem::replace(&mut self.node, Node::new(nid, WORLD_SEED, false));
+        let mut node = std::mem::replace(
+            &mut self.node,
+            Node::with_seed(self.node_seed, WORLD_SEED, false),
+        );
         // качество ДО эры: локальный материал (4–10 пар) может быть узким
         // и перезаписать хорошо обученный сетевой адаптер — поэтому держим
         // копию и откатываем при деградации (аналог accept-гейта роя).
@@ -374,14 +373,14 @@ impl PhoneCore {
     /// печати бракуются), поэтому метрикой служит «рой:net_done».
     pub fn swarm_stats(&self) -> String {
         let addrs = self.peers();
-        let roster: Vec<u16> = self
+        let roster: Vec<NodeId> = self
             .kv
             .get(P_LAST_ROSTER)
             .map(|b| {
-                b.as_chunks::<2>()
+                b.as_chunks::<32>()
                     .0
                     .iter()
-                    .map(|c| u16::from_le_bytes(*c))
+                    .map(|c| NodeId::from_bytes(*c))
                     .collect()
             })
             .unwrap_or_default();
@@ -476,7 +475,7 @@ mod tests {
         assert_ne!(pub_a, sim_pub, "ключ совпал с известным сим-ключом");
         assert_eq!(
             a.node.id,
-            u16::from_be_bytes([pub_a[0], pub_a[1]]),
+            NodeId::from_pubkey(&pub_a),
             "NodeId не выведен из pubkey"
         );
         drop(a);
@@ -505,8 +504,12 @@ mod tests {
     /// остаётся случайной — её проверяет node_identity_*.
     fn open_fixed(dir: &std::path::Path) -> PhoneCore {
         let mut core = PhoneCore::open(dir).unwrap();
-        core.node.id = 7;
-        core.node.signer = Box::new(dinet_crypto::Ed25519Signer::from_seed(&[7u8; 32]));
+        let seed = [7u8; 32]; // sim-адрес NodeId::sim(7), но личность явная
+        let mut node = Node::with_seed(seed, WORLD_SEED, false);
+        node.adapter = core.node.adapter.clone();
+        node.proxy = core.node.proxy.clone();
+        core.node = node;
+        core.node_seed = seed;
         core
     }
 
@@ -673,23 +676,25 @@ mod tests {
         assert!(s.contains("последняя эра сети: нет"), "{s}");
         // адрес роя + след probe: состав и время — как их пишет net_probe
         core.add_peer("10.0.2.2:9300").unwrap();
+        let ids = [NodeId::sim(3), NodeId::sim(7), NodeId::sim(11)];
         let mut rb = Vec::new();
-        for id in [3u16, 7, 11] {
-            rb.extend_from_slice(&id.to_le_bytes());
+        for id in ids {
+            rb.extend_from_slice(&id.0);
         }
         core.kv.put(P_LAST_ROSTER, &rb).unwrap();
         core.kv.put(P_LAST_SEEN, &(now_ts() - 120).to_le_bytes()).unwrap();
         // след сетевого вклада: последняя эра сети (пишет net_tick)
         core.kv.put("рой:net_done", &559u32.to_le_bytes()).unwrap();
         let s = core.swarm_stats();
+        let roster_line = format!("{:?} — 3 узл.", ids);
         assert!(s.contains("адресов 1 (10.0.2.2:9300)"), "{s}");
-        assert!(s.contains("[3, 7, 11] — 3 узл."), "{s}");
+        assert!(s.contains(&roster_line), "{s}");
         assert!(s.contains("видели 2 мин назад"), "{s}");
         assert!(s.contains("последняя эра сети: 559"), "{s}");
         // состав/seen переживают рестарт (рой-KV)
         drop(core);
         let core = PhoneCore::open(&dir).unwrap();
-        assert!(core.swarm_stats().contains("[3, 7, 11]"), "рестарт");
+        assert!(core.swarm_stats().contains(&roster_line), "рестарт");
     }
 
     #[test]

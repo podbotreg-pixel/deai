@@ -28,7 +28,6 @@ fn main() -> Result<(), String> {
     let mut bridges = Vec::new();
     let mut node_ids = Vec::new();
     let mut node_seeds = Vec::new();
-    let mut used_ids = std::collections::HashSet::new();
     for i in 0..n {
         let listen = format!("/ip4/0.0.0.0/tcp/{}", port0 + i);
         // ЛИЧНЫЙ ключ смотрителя: генерируется при первом запуске и
@@ -38,17 +37,9 @@ fn main() -> Result<(), String> {
         let seed = dinet_crypto::load_or_create_seed(&seed_path)
             .map_err(|e| format!("seed смотрителя {i}: {e}"))?;
         let pubkey = dinet_crypto::Ed25519Signer::from_seed(&seed).pubkey();
-        // GossipBridge выводит id узла из первых двух байт pubkey; сдвигать
-        // его нельзя — иначе id и подпись разойдутся. Коллизия 1/65536:
-        // честно падаем с подсказкой, пока NodeId не станет полным хешем.
-        let node_id = u16::from_be_bytes([pubkey[0], pubkey[1]]);
-        if !used_ids.insert(node_id) {
-            return Err(format!(
-                "коллизия NodeId {node_id} у смотрителя {i}; удалите {} или задайте другой каталог",
-                seed_path.display()
-            ));
-        }
-        println!("смотритель {i}: узел {node_id} (pub {:02x}{:02x}…)", pubkey[0], pubkey[1]);
+        // Адрес — ПОЛНЫЙ pubkey: 16-битного префикса и коллизий больше нет.
+        let node_id = dinet_node::swarm::NodeId::from_pubkey(&pubkey);
+        println!("смотритель {i}: узел {node_id} ({})", node_id.hex());
         bridges.push(
             dinet_p2p::GossipBridge::spawn_on(node_id, seed, &listen)
                 .map_err(|e| format!("узел {node_id}: {e}"))?,

@@ -327,15 +327,15 @@ mod tests {
     }
     impl dinet_node::transport::Transport for BusBox {
         fn send(&mut self, _ch: u8, from: NodeId, _to: Option<NodeId>, frame: &[u8]) {
-            if from != 17005 {
+            if from != NodeId::sim(17005) {
                 self.a_in.push(frame.to_vec());
             }
-            if from != 42000 {
+            if from != NodeId::sim(42000) {
                 self.b_in.push(frame.to_vec());
             }
         }
         fn collect(&mut self, _ch: u8, me: NodeId) -> Vec<Vec<u8>> {
-            let src = if me == 17005 { &mut self.a_in } else { &mut self.b_in };
+            let src = if me == NodeId::sim(17005) { &mut self.a_in } else { &mut self.b_in };
             std::mem::take(src)
         }
     }
@@ -355,22 +355,22 @@ mod tests {
     }
     impl dinet_node::transport::Transport for BusStar {
         fn send(&mut self, _ch: u8, from: NodeId, _to: Option<NodeId>, frame: &[u8]) {
-            if from != 17005 {
+            if from != NodeId::sim(17005) {
                 self.a_in.push(frame.to_vec()); // A слушает всех, кроме себя
             }
             // B слышит A и C
-            if from != 42000 {
+            if from != NodeId::sim(42000) {
                 self.b_in.push(frame.to_vec());
             }
             // C слышит ТОЛЬКО B (не A!)
-            if from == 42000 {
+            if from == NodeId::sim(42000) {
                 self.c_in.push(frame.to_vec());
             }
         }
         fn collect(&mut self, _ch: u8, me: NodeId) -> Vec<Vec<u8>> {
             let src = match me {
-                17005 => &mut self.a_in,
-                42000 => &mut self.b_in,
+                n if n == NodeId::sim(17005) => &mut self.a_in,
+                n if n == NodeId::sim(42000) => &mut self.b_in,
                 _ => &mut self.c_in,
             };
             std::mem::take(src)
@@ -396,9 +396,9 @@ mod tests {
 
         let mut relayed_other_b = 0u32;
         for _ in 0..10 {
-            let _ra = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
-            let rb = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
-            let rc = info_exchange_tick(&c_key, 42002, &c_key.pubkey(), &mut ic, &mut sc, &mut bus);
+            let _ra = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+            let rb = info_exchange_tick(&b_key, NodeId::sim(42000), &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+            let rc = info_exchange_tick(&c_key, NodeId::sim(42002), &c_key.pubkey(), &mut ic, &mut sc, &mut bus);
             relayed_other_b += rb.relayed_other;
             let _ = rc;
         }
@@ -436,8 +436,8 @@ mod tests {
         let mut pushes_b = 0u32;
         let mut seals_out_b = 0u32;
         for _ in 0..8 {
-            let ra = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
-            let rb = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+            let ra = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+            let rb = info_exchange_tick(&b_key, NodeId::sim(42000), &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
             eprintln!("A: {ra:?}");
             eprintln!("B: {rb:?}");
             pushes_a += ra.pushed;
@@ -460,8 +460,8 @@ mod tests {
 
         // повторные тики ничего не добавляют (id = хэш канона)
         for _ in 0..3 {
-            let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
-            let rb = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+            let _ = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+            let rb = info_exchange_tick(&b_key, NodeId::sim(42000), &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
             assert_eq!(rb.taken, 0, "дубликаты отвергнуты");
             assert_eq!(ib.len(), 2);
         }
@@ -488,10 +488,10 @@ mod tests {
             Payload::InfoAsk { ids: vec![exp.info_id] },
         )
         .unwrap();
-        bus.send(CH_INFO, 42000, None, &ask);
-        let ra = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+        bus.send(CH_INFO, NodeId::sim(42000), None, &ask);
+        let ra = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
         assert_eq!(ra.answered, 0, "A ответил телом сырого опыта");
-        let _ = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+        let _ = info_exchange_tick(&b_key, NodeId::sim(42000), &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
         assert!(!ib.has(&exp.info_id), "опыт доехал по аску");
     }
 
@@ -512,8 +512,8 @@ mod tests {
         let mut sb = InfoExchangeState::new();
 
         for _ in 0..4 {
-            let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
-            let _ = info_exchange_tick(&b_key, 42000, &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
+            let _ = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+            let _ = info_exchange_tick(&b_key, NodeId::sim(42000), &b_key.pubkey(), &mut ib, &mut sb, &mut bus);
         }
         assert_eq!(ib.quorum_count(&ins.info_id), 1, "B подписал без команды");
 
@@ -530,8 +530,8 @@ mod tests {
             },
         )
         .unwrap();
-        bus.send(CH_INFO, 42000, None, &frame);
-        let _ = info_exchange_tick(&a_key, 17005, &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
+        bus.send(CH_INFO, NodeId::sim(42000), None, &frame);
+        let _ = info_exchange_tick(&a_key, NodeId::sim(17005), &a_key.pubkey(), &mut ia, &mut sa, &mut bus);
         assert_eq!(ia.quorum_count(&ins.info_id), 2, "печать не долетела к автору");
     }
 

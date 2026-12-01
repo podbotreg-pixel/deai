@@ -77,7 +77,7 @@ fn main() {
     let start = pid * k;
     let mine_len = if pid + 1 == procs { n_clients - start } else { k };
 
-    let all_ids: Vec<NodeId> = (0..n_clients as u16).collect();
+    let all_ids: Vec<NodeId> = (0..n_clients).map(|i| NodeId::sim(i as u16)).collect();
     // ДИАЛОГИ каждого клиента — его собственный опыт, никто другой их не видит:
     // в эру уходит только DP-дельта локального fit.
     let mut dialogs: Vec<Vec<(String, String)>> = vec![Vec::new(); mine_len];
@@ -110,7 +110,7 @@ fn main() {
         let reports = era_tally(&mut nodes, &all_ids, &mut spool, era, &cfg, mids);
         barrier(&dir, era, "announce", pid, procs);
         for (ci, r) in reports.iter().enumerate() {
-            println!("{}", fmt_rep(pid, (start + ci) as u16, dialogs[ci].len(), r));
+            println!("{}", fmt_rep(pid, nodes[ci].id, dialogs[ci].len(), r));
         }
         // после announce-барьера все прочли всё — чистим спул
         barrier(&dir, era, "sweep", pid, procs);

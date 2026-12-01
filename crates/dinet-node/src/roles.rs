@@ -24,7 +24,7 @@ pub fn peer_order(all: &[NodeId]) -> Vec<NodeId> {
 pub fn aggregator_for(all: &[NodeId], era: u32) -> NodeId {
     let order = peer_order(all);
     if order.is_empty() {
-        return 0;
+        return NodeId::sim(0);
     }
     order[(era as usize) % order.len()]
 }
@@ -50,7 +50,12 @@ pub fn auditors_for(all: &[NodeId], era: u32, pct: f32) -> Vec<NodeId> {
     let want = audit_want(others.len(), pct);
     let mut keyed: Vec<(u64, NodeId)> = others
         .into_iter()
-        .map(|id| (mix64(id as u64 ^ (era as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)), id))
+        .map(|id| {
+            (
+                mix64(id.hash_u64() ^ (era as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                id,
+            )
+        })
         .collect();
     keyed.sort();
     keyed.into_iter().take(want).map(|(_, id)| id).collect()
@@ -69,24 +74,27 @@ mod tests {
 
     #[test]
     fn rotation_visits_every_peer_once_per_cycle() {
-        let all: Vec<NodeId> = vec![7, 2, 9, 2, 4, 9]; // дубли dedup'ятся
-        assert_eq!(peer_order(&all), vec![2, 4, 7, 9]);
-        let n = 4;
+        let all: Vec<NodeId> = [7, 2, 9, 2, 4, 9].map(NodeId::sim).to_vec(); // дубли dedup'ятся
+        let mut want = all.clone();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(peer_order(&all), want);
+        let n = want.len();
         let mut seen = Vec::new();
-        for era in 0..n {
+        for era in 0..n as u32 {
             let agg = aggregator_for(&all, era);
             assert!(!seen.contains(&agg), "агрегатор повторился в цикле: {seen:?}");
             seen.push(agg);
         }
         seen.sort_unstable();
-        assert_eq!(seen, vec![2, 4, 7, 9], "за N эр роль обошла всех");
+        assert_eq!(seen, want, "за N эр роль обошла всех");
         // круг замыкается: эра N — снова первый
-        assert_eq!(aggregator_for(&all, n), aggregator_for(&all, 0));
+        assert_eq!(aggregator_for(&all, n as u32), aggregator_for(&all, 0));
     }
 
     #[test]
     fn auditors_are_deterministic_and_sane() {
-        let all: Vec<NodeId> = (0..10).collect();
+        let all: Vec<NodeId> = (0..10).map(NodeId::sim).collect();
         // 10% прочих (9) → ceil = 1, но кворум минимум 3
         let a0 = auditors_for(&all, 0, 0.10);
         assert_eq!(a0.len(), 3);
@@ -102,14 +110,14 @@ mod tests {
         let agg = aggregator_for(&all, 3);
         assert!(!full.contains(&agg));
         // крошечный рой: N=2 — ровно 1 аудитор (кворум не растянешь)
-        let duo: Vec<NodeId> = vec![3, 1];
+        let duo: Vec<NodeId> = vec![NodeId::sim(3), NodeId::sim(1)];
         let aud = auditors_for(&duo, 0, 0.10);
         assert_eq!(aud.len(), 1);
         assert_ne!(aud[0], aggregator_for(&duo, 0));
         // N=1 — никому проверять нечего
-        assert!(auditors_for(&[6], 0, 0.10).is_empty());
+        assert!(auditors_for(&[NodeId::sim(6)], 0, 0.10).is_empty());
         // перемена порядка списка ничего не меняет: сортировка сперва
-        let rev: Vec<NodeId> = (0..10).rev().collect();
+        let rev: Vec<NodeId> = (0..10).rev().map(NodeId::sim).collect();
         assert_eq!(auditors_for(&all, 2, 0.15), auditors_for(&rev, 2, 0.15));
     }
 }

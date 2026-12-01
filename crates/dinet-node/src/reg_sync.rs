@@ -156,7 +156,7 @@ mod tests {
         };
         let dir = tmpdir("join");
         let mut nodes: Vec<SwarmNode> =
-            (0..4usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..4usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let mut t = MeshTransport::new(4);
         let mut regs: Vec<RegistryLog> = (0..4)
@@ -214,7 +214,7 @@ mod tests {
         };
         let dir = tmpdir("poison");
         let mut nodes: Vec<SwarmNode> =
-            (0..4usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..4usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let mut t = MeshTransport::new(4);
         let mut regs: Vec<RegistryLog> = (0..4)
@@ -270,7 +270,7 @@ mod tests {
             MsgType::RegOffer,
             Payload::RegOffer { records: poisoned_offer },
         );
-        t2.send(crate::transport::CH_REG, 0, Some(3), &frame);
+        t2.send(crate::transport::CH_REG, NodeId::sim(0), Some(NodeId::sim(3)), &frame);
 
         let rep = reg_sync(&mut nodes, &ids, &mut t2, &mut regs);
         // фальшивая запись: append отклонил (нет кворума/цепочка мимо),

@@ -129,6 +129,7 @@ const T_CSCALE: u8 = 51;
 const T_CQ: u8 = 52;
 /// Сетевой барьер фазы: номер фазы эры (0 = приглашение к эре).
 const T_PHASE: u8 = 51;
+const T_BAR_ERA: u8 = 53;
 const T_DELTA: u8 = 31;
 const T_NORM: u8 = 32;
 
@@ -297,7 +298,7 @@ pub enum Payload {
     SkillShare { skill_hash: [u8; 32], abi_version: u16, body: Vec<u8> },
     /// Сетевой барьер фазы эры: хэш эры + номер фазы (пересылается по
     /// CH_BARRIER); подписан ключом узла, как любой wire-кадр.
-    EraBar { era_id: [u8; 32], phase: u8 },
+    EraBar { era: u32, miner: [u8; 32], phase: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -482,8 +483,9 @@ fn encode_payload(p: &Payload) -> Vec<u8> {
             e.num(T_ABI, *abi_version as u32);
             e.bytes(T_BODY, body);
         }
-        Payload::EraBar { era_id, phase } => {
-            e.b32(T_ERA, era_id);
+        Payload::EraBar { era, miner, phase } => {
+            e.num(T_BAR_ERA, *era);
+            e.b32(T_ERA, miner);
             e.num(T_PHASE, *phase as u32);
         }
     }
@@ -784,7 +786,8 @@ fn decode_payload(mt: MsgType, b: &[u8]) -> Result<Payload, ProtoError> {
             body: d.bytes(T_BODY, MAX_SKILL_SHARE_PAYLOAD)?,
         }),
         MsgType::EraBar => Ok(Payload::EraBar {
-            era_id: d.b32(T_ERA)?,
+            era: d.u32(T_BAR_ERA)?,
+            miner: d.b32(T_ERA)?,
             phase: d.u8(T_PHASE)?,
         }),
     }

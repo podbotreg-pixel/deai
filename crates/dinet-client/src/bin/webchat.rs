@@ -93,7 +93,7 @@ use dinet_node::infosphere::{
     craft_entry, InfoRec, InfoStore, KIND_EXPERIENCE, KIND_FACT,
     KIND_INSTRUCTION,
 };
-use dinet_node::swarm::{accuracy, run_era_partition, Node, SimConfig};
+use dinet_node::swarm::{accuracy, run_era_partition, Node, NodeId, SimConfig};
 use dinet_node::transport::MeshTransport;
 
 // ---------------------------------------------------------------------------
@@ -273,6 +273,9 @@ fn respond_stream_start(stream: &mut TcpStream) {
 
 struct EraNode {
     node: Node,
+    /// личный seed узла: из него выводятся ключ, NodeId и X25519 при
+    /// подмене узла заглушкой на время фаз (PeerBook не Clone)
+    seed: [u8; 32],
     valid: Vec<(String, String)>, // валидные учителя пары (микроязык)
     eras: u32,
     cps: u32,
@@ -339,9 +342,9 @@ fn era_tick(era: &Arc<Mutex<EraNode>>) {
         return;
     }
     let cfg = SimConfig::default();
-    // заполнитель заменится реальным узлом ниже (id — только до возврата)
-    let nid = e.node.id;
-    let mut node = std::mem::replace(&mut e.node, Node::new(nid, 7, false));
+    // заполнитель заменится реальным узлом ниже; id/ключ — из того же seed
+    let seed = e.seed;
+    let mut node = std::mem::replace(&mut e.node, Node::with_seed(seed, 7, false));
     node.batch_override = Some(pairs_to_batch(&e.valid));
     let mut mesh = MeshTransport::with_ids(&[node.id]);
     let mut mine = vec![node];
@@ -1023,7 +1026,7 @@ fn p2p_info_thread(st: Arc<ChatState>, node_seed: [u8; 32], mut bridge: dinet_p2
 
     let key = Ed25519Signer::from_seed(&node_seed);
     let my_pub = key.pubkey();
-    let me_id = u16::from_be_bytes([my_pub[0], my_pub[1]]);
+    let me_id = NodeId::from_pubkey(&my_pub);
     let mut state = InfoExchangeState::new();
     let mut tick_n = 0u64;
     loop {
@@ -1060,7 +1063,7 @@ fn p2p_lora_thread(
 
     let key = Ed25519Signer::from_seed(&node_seed);
     let my_pub = key.pubkey();
-    let me_id = u16::from_be_bytes([my_pub[0], my_pub[1]]);
+    let me_id = NodeId::from_pubkey(&my_pub);
     let seed_path = std::path::Path::new(&st.dir).with_extension("lora.gguf");
     let prefix = st.dir.clone();
     let mut sync = LoraSync::new();
@@ -1148,10 +1151,9 @@ fn net_eras_thread(
     use dinet_registry::RegistryLog;
 
     let key = Ed25519Signer::from_seed(&node_seed);
-    let me = u16::from_be_bytes([key.pubkey()[0], key.pubkey()[1]]);
+    let me = NodeId::from_pubkey(&key.pubkey());
     // v1-ключ узла, книга состава через волну (узел ждёт соседей молча)
-    let mut node = Node::new(me, 7, false);
-    node.signer = Box::new(Ed25519Signer::from_seed(&node_seed));
+    let mut node = Node::with_seed(node_seed, 7, false);
     // Волна состава: до стыковки РОЯ (≥3 пиров — кворум сетевых эр) при
     // тишине 1с; cap 2.5 мин — стартовавший первым узел НЕ умирает,
     // пока dialed-соседи поднимутся. Каждый ход: анонс + накоп чужих.
@@ -1804,7 +1806,7 @@ fn main() {
     let eras = u32::try_from(kver("рой:eras")).unwrap_or(0).min(u32::MAX - 1);
     let cps = u32::try_from(kver("рой:cps")).unwrap_or(0).min(u32::MAX - 1);
     // v1-ЛИЧНЫЙ КЛЮЧ УЗЛА (не сим-вывод [id;32]): генерируется при первом
-    // старте и хранится в рой-KV; id = первые два байта pubkey (как в
+    // старте и хранится в рой-KV; NodeId = ПОЛНЫЙ pubkey (как в
     // GossipBridge). Несистемная подпись → записи/эры клиента проверяемы
     // чужими узлами, сам узел различим среди других.
     let node_seed: [u8; 32] = match kv.get("node:seed") {
@@ -1819,16 +1821,14 @@ fn main() {
             s
         }
     };
-    let node_key = Ed25519Signer::from_seed(&node_seed);
-    let node_pub = node_key.pubkey();
-    let node_id = u16::from_be_bytes([node_pub[0], node_pub[1]]);
+    let node_pub = Ed25519Signer::from_seed(&node_seed).pubkey();
+    let node_id = NodeId::from_pubkey(&node_pub);
     println!(
-        "v1-ключ узла: id={node_id}, pub={:02x}{:02x}{:02x}{:02x}… (seed в рой-KV)",
+        "v1-ключ узла: id={node_id} ({}), pub={:02x}{:02x}{:02x}{:02x}… (seed в рой-KV)",
+        node_id.hex(),
         node_pub[0], node_pub[1], node_pub[2], node_pub[3]
     );
-    let mut node = Node::new(node_id, 7, false);
-    let node_pub = node_key.pubkey();
-    node.signer = Box::new(node_key); // v1: личный ключ вместо сим-вывода
+    let mut node = Node::with_seed(node_seed, 7, false);
     if let Some(ab) = kv.get("рой:adapter") {
         let vals: Vec<f32> = ab
             .as_chunks::<4>().0.iter()
@@ -1841,6 +1841,7 @@ fn main() {
     }
     let era = EraNode {
         node,
+        seed: node_seed,
         valid: Vec::new(),
         eras,
         cps,

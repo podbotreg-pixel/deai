@@ -243,7 +243,7 @@ mod tests {
 
     fn roster(n: usize, byz_at: Option<usize>) -> Vec<SwarmNode> {
         (0..n)
-            .map(|i| SwarmNode::new(i as NodeId, 7, byz_at == Some(i)))
+            .map(|i| SwarmNode::new(i as u16, 7, byz_at == Some(i)))
             .collect()
     }
 

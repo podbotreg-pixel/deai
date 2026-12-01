@@ -410,7 +410,7 @@ mod tests {
         };
         let dir = tmpdir("loss");
         let mut nodes: Vec<SwarmNode> =
-            (0..6usize).map(|i| SwarmNode::new(i as NodeId, 7, i == 5)).collect();
+            (0..6usize).map(|i| SwarmNode::new(i as u16, 7, i == 5)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let mut t = MeshTransport::new(6);
         let mut regs: Vec<RegistryLog> = (0..6)

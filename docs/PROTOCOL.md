@@ -8,6 +8,8 @@
 
 - Каждый пакет: `version(1B) | type(1B) | sender DID-key (32B) | sig(64B) | payload`.
   Подпись — ed25519 от `type||payload||sender`; проверка на приёме обязательна.
+- `sender` — не только ключ подписи, но и полный адрес узла (`NodeId`):
+  отдельной привязки id↔pubkey и отдельного поля id в кадре нет.
 - Все числа little-endian. Строки — UTF-8, length-prefixed.
 - Контент-адресация: `sha32` (32 байта SHA-256) во всей сети.
 
@@ -25,8 +27,8 @@
 
 | код | имя | payload |
 |---|---|---|
-| 0x01 | `HELLO` | u16 proto_ver; u8[4] caps (roles); u32 epoch_time; 2B port; PeerInfo[] |
-| 0x02 | `HELLO_ACK` | PeerInfo[] (наши адреса) |
+| 0x01 | `HELLO` | u16 proto_ver; u8[4] caps (roles); u16 port (TCP-порт слушания; 0 в sim) |
+| 0x02 | `HELLO_ACK` | u16 proto_ver; u8[4] caps; u16 port; peer_ids: [32B] (PEX-список известных ключей) |
 | 0x10 | `TRAIN_OFFER` | era_id(32B), adapter_hash(32B), dp_eps(u8 x10), size_bytes(u32), steps(u32) |
 | 0x11 | `UPD_SHARE` (SecureAgg-share) | era_id; agg_id(32B); c_share(i64[N], покомпонентно, зашифрованно pairwise-маской); nonce(16B) |
 | 0x12 | `POW-TR` (proof-of-training) | min_train_swarm-seconds, подпись времени, hash-LM-snapshot (merkle) |
@@ -39,13 +41,29 @@
 | 0x31 | `EVAL_VOTE` | evaluator_id, checkpoint_id, ppl(f32), pass@k(u8), sig |
 | 0x40 | `SKILL_SHARE` | skill_hash(32B), abi_version, body — FAO-карточка `FAO_CARD` (M4): подписанный автором `SKILL_SHARE v1` + подписанная evaluators'ом награда `(skill_hash, successes, attempts, era)`; без приватных траекторий, repsig = подпись награды |
 | 0x50 | `EVAL_VOTE-REQ` | checkpoint_id, датасет-chunk-ссылки |
+| 0x5D | `ERA_BAR` | era(u32); miner(32B NodeId); phase(u8) — сетевой барьер фаз эры (канал 10) |
 | 0x60 | `REP_GOSSIP` | pair (peer_a, peer_b, score i8 окна 30д) — housekeeping |
+
+## 2.1 Идентичность и адресация
+
+- `NodeId` — полные 32 байта ed25519-pubkey (`Frame.sender`). Короткая
+  метка `short()` (первые 2 байта) — только для логов/UI, не для адресации.
+- Ростер/кворум/роли/fork-choice сортируют и сравнивают полные `NodeId`
+  лексикографически; 16-битных адресов и префиксных коллизий нет.
+- Темы gossipsub: broadcast `dinet/v0/{ch}/all`; адресная
+  `dinet/v0/{ch}/t{node_id.hex()}` (64 hex-цифры).
+- Имена файлов спула: `c{ch}-{to_hex|all}-{from_hex}-{seq}.wif`.
+- `Hello.port` — только TCP-порт: идентичность всегда выводится из
+  `sender`, а `Node::with_seed` держит подпись, адрес и X25519-секрет из
+  одного seed.
 
 ## 3. Раунды и «эры»
 
-- `era_id = SHA256(parent_checkpoint_id || floor(unix_time / 3600))` — часовой счётчик.
-- Внутри эры: window ≥50 узлов → aggregator-кворум → checkpoint.
-- Если window не набран: era переносится (апдейты копятся, трафик равен 0).
+- Эра — счётчик `u32`; где в payload нужен 32-байтный id,
+  `era_id = SHA256(era)` (`era_hash32`). Сетевой барьер эры несёт
+  `EraBar { era, miner: NodeId, phase }`, а не упакованный 16-битный id.
+- Внутри эры: кворум состава/агрегатор → checkpoint.
+- Если состав/кворум не набран: era переносится (апдейты копятся, трафик равен 0).
 - DSL-фаза эры (EFFEKT+DSL): **A+** — сразу после своего вклада узел публикует
   `CARRIER_SHARE` (0x24, канал 11: логиты личной прокси на общих carrier-входах);
   **D+** — после агрегации дельт рой пулит логиты МЕДИАНОЙ и дистиллирует в общий

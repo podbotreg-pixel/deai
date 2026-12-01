@@ -223,7 +223,8 @@ pub fn lora_exchange_tick(
         if frame.sender == *me_pub {
             continue; // свой loopback
         }
-        let from = u16::from_be_bytes([frame.sender[0], frame.sender[1]]);
+        // адрес отправителя — полный pubkey кадра, не 16-битный префикс
+        let from = NodeId::from_pubkey(&frame.sender);
         if wire_left > 0 {
             wire_left -= 1;
             let kind = match &frame.payload {
@@ -650,7 +651,7 @@ mod tests {
 
     fn nid(seed: u8) -> NodeId {
         let key = Ed25519Signer::from_seed(&[seed; 32]);
-        u16::from_be_bytes([key.pubkey()[0], key.pubkey()[1]])
+        NodeId::from_pubkey(&key.pubkey())
     }
 
     fn na() -> NodeId {

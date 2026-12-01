@@ -196,7 +196,7 @@ pub fn anchors_seal(
 ) -> Vec<usize> {
     let min = notary_min(all_ids.len());
     let anchor_ids: Vec<NodeId> = (0..anchors.len())
-        .map(|i| all_ids.len() as NodeId + i as NodeId)
+        .map(|i| NodeId::sim((all_ids.len() + i) as u16))
         .collect();
 
     // 1) каждый рой-узел штампует свою голову (прямо каждому анкору —
@@ -253,7 +253,7 @@ pub fn anchors_bonded(
 ) -> Vec<Option<AnchorBond>> {
     let anchor_min = notary_min(anchors.len());
     let anchor_ids: Vec<NodeId> = (0..anchors.len())
-        .map(|i| all_ids.len() as NodeId + i as NodeId)
+        .map(|i| NodeId::sim((all_ids.len() + i) as u16))
         .collect();
     // рой-пуб-ключ → NodeId (адрес ответа): своя книга v1-клиента или
     // sim-вывод из id (Box<dyn Verifier> не клонируется — перенос)
@@ -277,9 +277,9 @@ pub fn anchors_bonded(
             let Ok(f) = Frame::decode(&raw) else { continue };
             let Payload::AnchorAsk = f.payload else { continue };
             let Some(&nid) = book.nid_by_sender.get(&f.sender) else { continue };
-            // анкор не имеет рой-ключей: идентичность ответа — адрес
-            // канала (в реальном слое — сетевой адрес анкора из конфига)
-            let sender = [aid as u8; 32];
+            // анкор не имеет рой-ключей: идентичность ответа — полный
+            // адрес канала (в реальном слое — ключ/адрес анкора из конфига)
+            let sender = aid.0;
             let frame = Frame {
                 msg_type: MsgType::AnchorTell,
                 sender,
@@ -296,14 +296,14 @@ pub fn anchors_bonded(
     // 3) узлы собирают ответы: пара большинства anchor_min разных анкоров
     let mut bonds = vec![None; mine.len()];
     for idx in 0..mine.len() {
-        let mut votes: std::collections::BTreeMap<(u32, [u8; 32]), Vec<u8>> =
+        let mut votes: std::collections::BTreeMap<(u32, [u8; 32]), Vec<[u8; 32]>> =
             std::collections::BTreeMap::new();
         for raw in transport.collect(CH_ANCHOR, mine[idx].id) {
             let Ok(f) = Frame::decode(&raw) else { continue };
             let Payload::AnchorTell { head_seq, head_id } = f.payload else { continue };
             let list = votes.entry((head_seq, head_id)).or_default();
-            if !list.contains(&f.sender[0]) {
-                list.push(f.sender[0]);
+            if !list.contains(&f.sender) {
+                list.push(f.sender);
             }
         }
         let mut best: Option<((u32, [u8; 32]), usize)> = None;
@@ -393,7 +393,7 @@ mod tests {
         let cfg = SimConfig { reveal_every: 2, ..Default::default() };
         let dir = tmpdir(tag);
         let mut nodes: Vec<crate::swarm::Node> =
-            (0..4usize).map(|i| crate::swarm::Node::new(i as NodeId, 7, false)).collect();
+            (0..4usize).map(|i| crate::swarm::Node::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let mut t = MeshTransport::new(6); // 4 роя + 2 анкора (id 4, 5)
         let mut regs: Vec<RegistryLog> = (0..4)
@@ -461,7 +461,7 @@ mod tests {
             MsgType::AnchorStamp,
             Payload::AnchorStamp { head_seq: 5, head_id: [7u8; 32] },
         );
-        let aid = (ids.len() as NodeId) + 1;
+        let aid = NodeId::sim((ids.len() + 1) as u16);
         t.send(crate::transport::CH_ANCHOR, nodes[0].id, Some(aid), &frame);
         let counts = anchors_seal(&mut nodes, &ids, &regs, &mut anchors, &mut t);
         assert!(counts.iter().all(|&c| c == 0), "левая голова докоммитилась: {counts:?}");

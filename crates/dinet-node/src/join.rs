@@ -4,13 +4,16 @@
 //! со своим pubkey. Протокольный ход:
 //! 1. новичок объявляет сеть кадром `Hello 0x01` (proto_ver/caps/port),
 //!    подписанным своим свежим ключом; поле `sender` — сам pubkey
-//!    (32 байта): встречный строит верификатор прямо из него и
-//!    проверяет подпись — TOFU (trust on first use);
+//!    (32 байта) и ОДНОВРЕМЕННО полный `NodeId`: встречный строит
+//!    верификатор прямо из него и проверяет подпись — TOFU;
 //! 2. каждый встречный заносит новичка в СВОЮ книгу (`PeerBook::enroll`)
 //!    и целит ему `HelloAck 0x02` со списком известных ключей (PEX);
 //! 3. новичок собирает Ack'и: их senders тоже TOFU-заносятся в его
 //!    книгу; дальше обе стороны умеют сверять подписи друг друга в
 //!    любых роевых раундах.
+//!
+//! `Hello.port` — TCP-порт слушания, НЕ идентичность: адрес узла всегда
+//! `sender` (pubkey). Подменить id, не подменив ключ, нельзя.
 //!
 //! TOFU-нюанс (v1): первый контакт мог подсмотреть MITM — в живом
 //! протоколе это смягчается пинами через DHT/анкоры; сим проверяет
@@ -32,14 +35,9 @@ pub struct JoinReport {
 
 /// TOFU одного сырого кадра: подпись поверх тела кадра ключом ИЗ `sender`
 /// → занесение в книгу. `want` — ожидаемый тип (чужие типы бракуются).
+/// Адрес узла — сам `sender`: отдельного заявленного id больше нет.
 /// Возврат true — занесён (это новый знакомый).
-fn tofu_learn(
-    node: &mut Node,
-    book: &mut PeerBook,
-    raw: &[u8],
-    want: MsgType,
-    nid: Option<NodeId>,
-) -> bool {
+fn tofu_learn(node: &mut Node, book: &mut PeerBook, raw: &[u8], want: MsgType) -> bool {
     let f = match tofu_check(node, raw) {
         Some(f) => f,
         None => return false,
@@ -50,8 +48,8 @@ fn tofu_learn(
     }
     let fresh = !book.knows(&f.sender);
     // Коллизия NodeId (id занят другим ключом) — не знакомимся: иначе
-    // два ключа смешают вклады под одним роевым адресом.
-    let accepted = book.enroll(f.sender, nid);
+    // два ключа смешали бы вклады под одним роевым адресом.
+    let accepted = book.enroll(f.sender, Some(NodeId::from_pubkey(&f.sender)));
     if !accepted {
         node.rejected_frames += 1;
     }
@@ -124,7 +122,7 @@ pub fn hello_join(
     for idx in 0..peers.len() {
         let mut ack_dids = books[idx].senders();
         for raw in transport.collect(CH_HELLO, peers[idx].id) {
-            let _ = tofu_learn(&mut peers[idx], &mut books[idx], &raw, MsgType::Hello, Some(newcomer.id));
+            let _ = tofu_learn(&mut peers[idx], &mut books[idx], &raw, MsgType::Hello);
         }
         if !ack_dids.contains(&my_key) && books[idx].knows(&my_key) {
             ack_dids.push(my_key);
@@ -162,7 +160,7 @@ pub fn hello_join(
             newcomer.rejected_frames += 1;
             continue;
         };
-        if tofu_learn(newcomer, nbook, &raw, MsgType::HelloAck, None) {
+        if tofu_learn(newcomer, nbook, &raw, MsgType::HelloAck) {
             recognized += 1;
         }
     }
@@ -173,21 +171,15 @@ pub fn hello_join(
 }
 
 // ---------------------------------------------------------------------------
-// Консенсус состава (v0-M2): взаимная Hello-волна + самосертификация id.
-// Состав роя — отсортированный набор объявленных NodeId. Заявка
-// самосертифицируется: кадр подписан собственным ключом, и ОДНА из
-// схем вывода id сходится — либо sim (pk(seed[id]) == sender), либо
-// v1 webchat (id = две первые байта pubkey). Чужой id под своим
-// ключом не пройдёт ни одной: владелец ключа обязан быть владельцем id.
+// Консенсус состава (v0-M2): взаимная Hello-волна.
+// Состав роя — отсортированный набор `NodeId`, а `NodeId` = pubkey кадра.
+// Заявка самосертифицируется самим устройством протокола: подпись
+// проверяется ключом `sender`, и этот же ключ и есть адрес. Заявить
+// чужой id, не имея его ключа, невозможно — отдельного поля id нет.
 // ---------------------------------------------------------------------------
 
-/// PK, который sim-узел `id` получит из seed `[id;32]` (тот же вывод, что
-/// в `Node::new`; самосертификация знает только эту схему).
-pub fn pk_of_nid(id: NodeId) -> [u8; 32] {
-    dinet_crypto::Ed25519Signer::from_seed(&[id as u8; 32]).pubkey()
-}
-
-/// Заявка состава: подписанный Hello со СВОИМ id в поле port (broadcast).
+/// Заявка состава: подписанный Hello со своим ключом (broadcast).
+/// `port` — TCP-порт слушания (0 в sim), идентичность — `sender`.
 /// Повторы безвредны — слушатели заносят пир один раз.
 pub fn roster_announce(node: &mut Node, transport: &mut dyn Transport) {
     let caps: [bool; 4] = [true, false, false, false];
@@ -198,7 +190,7 @@ pub fn roster_announce(node: &mut Node, transport: &mut dyn Transport) {
         payload: Payload::Hello {
             proto_ver: dinet_proto::PROTO_VERSION as u16,
             caps,
-            port: node.id,
+            port: 0,
         },
     };
     let sender = hello.sender;
@@ -208,7 +200,7 @@ pub fn roster_announce(node: &mut Node, transport: &mut dyn Transport) {
     transport.send(CH_HELLO, node.id, None, &wire);
 }
 
-/// Обработать вход волны: TOFU-подпись + самосертификация заявленного id.
+/// Обработать вход волны: TOFU-подпись, адрес = `sender`.
 /// Возврат — сколько НОВЫХ пиров занесено (для тихого окна драйвера).
 pub fn roster_listen(
     node: &mut Node,
@@ -238,10 +230,11 @@ pub fn roster_listen(
                 continue;
             }
         };
-        let Payload::Hello { port, .. } = &f.payload else {
+        // Hello.port — только TCP-порт: идентичность берём из sender.
+        if !matches!(f.payload, Payload::Hello { .. }) {
             node.rejected_frames += 1;
             continue;
-        };
+        }
         let ver = match dinet_crypto::Ed25519Verifier::new(f.sender) {
             Some(v) => v,
             None => {
@@ -249,21 +242,13 @@ pub fn roster_listen(
                 continue;
             }
         };
-        // подпись ТОЛЬКО ключом sender; id самосертифицируется ОДНОЙ из
-        // двух схем вывода (обе бракуют чужой id под чужим ключом):
-        // sim — pk(seed[id]) == sender-ключ; v1 webchat — id = be16(pub[0..2])
         if !ver.verify(&body, &f.sig) {
             node.rejected_frames += 1;
             continue;
         }
-        let selfcert =
-            pk_of_nid(*port) == f.sender || u16::from_be_bytes([f.sender[0], f.sender[1]]) == *port;
-        if !selfcert {
-            node.rejected_frames += 1; // чужой id под своим ключом: брак
-            continue;
-        }
+        let nid = NodeId::from_pubkey(&f.sender);
         if !book.knows(&f.sender) {
-            if book.enroll(f.sender, Some(*port)) {
+            if book.enroll(f.sender, Some(nid)) {
                 fresh += 1;
             } else {
                 node.rejected_frames += 1; // id уже занят другим ключом
@@ -294,21 +279,21 @@ mod tests {
     #[test]
     fn newcomer_tofu_pex() {
         let mut peers: Vec<SwarmNode> =
-            (0..3usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..3usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = peers.iter().map(|n| n.id).collect();
         let mut books: Vec<PeerBook> =
             (0..3).map(|_| crate::swarm::peer_book_ids(&ids)).collect();
 
-        // v1-реалис: ключ СГЕНЕРИРОВАН, не выведен из id
-        // v1-генерация: seed от ОС (не выводится из id)
+        // v1-реалис: ключ СГЕНЕРИРОВАН, id — его pubkey (не выводится из метки)
         let rseed = random_seed().expect("ОС энтропия");
-        let _ = rseed;
-        let mut newcomer = SwarmNode::new(3, 7, false);
-        newcomer.signer = Box::new(Ed25519Signer::generate().expect("генерация"));
+        let mut newcomer = SwarmNode::with_seed(rseed, 7, false);
         let mut nbook = PeerBook::empty();
         assert!(nbook.is_empty());
 
-        let mut t = MeshTransport::new(4);
+        // mesh знает полные адреса: три встречных + новичок (случайный ключ)
+        let mut mesh_ids = ids.clone();
+        mesh_ids.push(newcomer.id);
+        let mut t = MeshTransport::with_ids(&mesh_ids);
         let rep = hello_join(&mut peers, &mut books, &mut newcomer, &mut nbook, &mut t);
         assert_eq!(rep.recognized, 3, "не все признали новичка: {rep:?}");
         // каждый встречный занёс pubkey новичка (TOFU)
@@ -352,7 +337,7 @@ mod tests {
     #[test]
     fn tofu_rejects_wrong_signer() {
         let mut peers: Vec<SwarmNode> =
-            (0..3usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..3usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = peers.iter().map(|n| n.id).collect();
         let mut books: Vec<PeerBook> =
             (0..3).map(|_| crate::swarm::peer_book_ids(&ids)).collect();
@@ -376,10 +361,10 @@ mod tests {
 
         let nbook = PeerBook::empty();
         let mut t = MeshTransport::new(4);
-        t.send(CH_HELLO, 3, Some(0), &wire);
+        t.send(CH_HELLO, NodeId::sim(3), Some(NodeId::sim(0)), &wire);
         // узел 0 ждёт hello-кадр и получает ПОДДЕЛКУ
-        let raw = transport_tap(&mut t, 0).remove(0);
-        assert!(!tofu_learn(&mut peers[0], &mut books[0], &raw, MsgType::Hello, Some(3)));
+        let raw = transport_tap(&mut t, NodeId::sim(0)).remove(0);
+        assert!(!tofu_learn(&mut peers[0], &mut books[0], &raw, MsgType::Hello));
         assert!(
             !books[0].knows(&victim_key),
             "подделка занесена в книгу"
@@ -413,7 +398,7 @@ mod tests {
     #[test]
     fn roster_waves_converge_bit_identical() {
         let mut nodes: Vec<SwarmNode> =
-            (0..5usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..5usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let mut books: Vec<PeerBook> = (0..5).map(|_| PeerBook::empty()).collect();
         let mut mesh = MeshTransport::new(5);
         for _round in 0..3 {
@@ -424,7 +409,8 @@ mod tests {
                 roster_listen(&mut nodes[i], &mut books[i], &mut mesh);
             }
         }
-        let want: Vec<NodeId> = (0..5).collect();
+        let mut want: Vec<NodeId> = (0..5u16).map(NodeId::sim).collect();
+        want.sort_unstable();
         for i in 0..5 {
             assert_eq!(
                 roster_now(nodes[i].id, &books[i]),
@@ -434,17 +420,19 @@ mod tests {
         }
     }
 
-    /// САМОСЕРТИФИКАЦИЯ: подписанный «чужой» id (у узла 9 подпись своя,
-    /// а заявка port=3) бракуется; честная заявка порт=9 проходит.
+    /// IDENTИЧНОСТЬ = sender: Hello.port — только TCP-порт, а не адрес.
+    /// Кадр ключа узла 9 с port=3 заносится как узел 9 (не 3); подменить
+    /// id, не подменив ключ, нельзя.
     #[test]
-    fn roster_rejects_forged_claim() {
+    fn roster_identity_is_sender_not_port() {
         let mut listener = SwarmNode::new(0, 7, false);
         let mut book = PeerBook::empty();
-        let mut mesh = MeshTransport::new(12);
-
-        // подделка: валидная подпись ключа узла 9, но port = 3 (чужой id)
         let imposter = SwarmNode::new(9, 7, false);
-        let forged = Frame {
+        let honest = SwarmNode::new(3, 7, false);
+        let mut mesh =
+            MeshTransport::with_ids(&[listener.id, imposter.id, honest.id]);
+
+        let hello = Frame {
             msg_type: MsgType::Hello,
             sender: imposter.signer.pubkey(),
             sig: [0u8; 64],
@@ -454,46 +442,47 @@ mod tests {
                 port: 3,
             },
         };
-        let body = forged.encode_payload().expect("payload");
+        let body = hello.encode_payload().expect("payload");
         let sig = imposter.signer.sign(&body);
-        let wire = forged
+        let wire = hello
             .encode_with_sender_sig(&imposter.signer.pubkey(), &sig)
             .expect("кадр");
         use crate::transport::Transport as _;
-        mesh.send(CH_HELLO, 9, None, &wire);
+        mesh.send(CH_HELLO, imposter.id, None, &wire);
 
-        assert_eq!(roster_listen(&mut listener, &mut book, &mut mesh), 0);
-        assert!(listener.rejected_frames > 0, "подделка не замечена");
-        assert!(book.is_empty(), "чужой id просочился в книгу");
+        assert_eq!(roster_listen(&mut listener, &mut book, &mut mesh), 1);
+        assert_eq!(listener.rejected_frames, 0, "честная подпись не бракуется");
+        assert!(book.knows(&imposter.signer.pubkey()), "ключ узла 9 не в книге");
+        let now = roster_now(listener.id, &book);
+        assert!(now.contains(&imposter.id), "адрес — pubkey отправителя");
+        assert!(!now.contains(&NodeId::sim(3)), "port=3 стал адресом");
 
-        // честная заявка (свой ключ под своим id) заносится
-        let mut honest = SwarmNode::new(3, 7, false);
+        // честная заявка узла 3 добавляется отдельно
+        let mut honest = honest;
         roster_announce(&mut honest, &mut mesh);
         assert_eq!(roster_listen(&mut listener, &mut book, &mut mesh), 1);
-        assert_eq!(roster_now(0, &book), vec![0, 3]);
+        assert_eq!(roster_now(listener.id, &book), {
+            let mut v = vec![listener.id, imposter.id, honest.id];
+            v.sort_unstable();
+            v
+        });
     }
 
-    /// v1-ВЫВОД id: ключ СГЕНЕРИРОВАН от энтропии ОС (не sim-вывод из id),
-    /// id = две первые байты pubkey — волна самосертифицирует такой вывод
-    /// (правило webchat --net) и заносит отправителя с РОЕВЫМ адресом id.
+    /// РЕАЛЬНЫЙ ключ от энтропии ОС: `NodeId` = pubkey, волна заносит
+    /// отправителя под его полным адресом без самосертификации-эвристик.
     #[test]
-    fn roster_accepts_v1_derived_id() {
+    fn roster_accepts_random_pubkey_id() {
         let mut listener = SwarmNode::new(0, 7, false);
         let mut book = PeerBook::empty();
-        let mut mesh = MeshTransport::new(2);
-
-        // v1-клиент: приватный ключ случайный, id вывел владелец ключа
-        let mut v1 = SwarmNode::new(0, 7, false);
-        v1.signer = Box::new(Ed25519Signer::generate().expect("генерация"));
+        let mut v1 = SwarmNode::with_seed(random_seed().expect("ОС энтропия"), 7, false);
         let pk = v1.signer.pubkey();
-        let id = u16::from_be_bytes([pk[0], pk[1]]);
-        v1.id = id;
+        let mut mesh = MeshTransport::with_ids(&[listener.id, v1.id]);
         roster_announce(&mut v1, &mut mesh);
 
         let fresh = roster_listen(&mut listener, &mut book, &mut mesh);
-        assert_eq!(fresh, 1, "v1-вывод id не самосертифицировался");
+        assert_eq!(fresh, 1, "реальный ключ не занесён");
         assert!(book.knows(&pk), "ключ v1-узла не в книге");
-        // роевой адрес заявленного id известен книге (адрес ответа)
-        assert_eq!(book.nid_by_sender.get(&pk), Some(&id));
+        assert_eq!(v1.id, NodeId::from_pubkey(&pk), "адрес = pubkey");
+        assert_eq!(book.nid_by_sender.get(&pk), Some(&v1.id));
     }
 }

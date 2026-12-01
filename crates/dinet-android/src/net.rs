@@ -53,8 +53,10 @@ impl PhoneCore {
         // узел на время сессии живёт локально (PeerBook не Clone);
         // адаптер телефона продолжается эрами роя, телефон с 0-материалом
         // не отправляется домой — эра честно ждёт приглашения
-        let nid = self.node.id;
-        let mut node = std::mem::replace(&mut self.node, Node::new(nid, crate::WORLD_SEED, false));
+        let mut node = std::mem::replace(
+            &mut self.node,
+            Node::with_seed(self.node_seed, crate::WORLD_SEED, false),
+        );
         let batch = pairs_to_batch(&self.valid_pairs());
         let mut book = PeerBook::empty();
         // реестр сетевого вклада: append-only, переживает рестарты;
@@ -127,8 +129,10 @@ impl PhoneCore {
         }
         std::thread::sleep(std::time::Duration::from_millis(GRAFT_MS));
         // узел на время probe живёт локально (PeerBook не Clone)
-        let nid = self.node.id;
-        let mut node = std::mem::replace(&mut self.node, Node::new(nid, crate::WORLD_SEED, false));
+        let mut node = std::mem::replace(
+            &mut self.node,
+            Node::with_seed(self.node_seed, crate::WORLD_SEED, false),
+        );
         let mut book = PeerBook::empty();
         wave_until_quiet(
             std::slice::from_mut(&mut node),
@@ -140,9 +144,9 @@ impl PhoneCore {
         let roster = roster_now(node.id, &book);
         self.node = node;
         // персист состава и времени (экран «Рой» читает после выхода)
-        let mut rb = Vec::new();
+        let mut rb = Vec::with_capacity(roster.len() * 32);
         for id in &roster {
-            rb.extend_from_slice(&id.to_le_bytes());
+            rb.extend_from_slice(&id.0);
         }
         let _ = self.kv.put(P_LAST_ROSTER, &rb);
         let _ = self.kv.put(P_LAST_SEEN, &crate::now_ts().to_le_bytes());
@@ -191,7 +195,10 @@ mod tests {
         let mut bridges = Vec::new();
         for id in [0u16, 1] {
             let seed = [0x50u8.wrapping_add(id as u8); 32];
-            bridges.push(dinet_p2p::GossipBridge::spawn(id, seed).expect("мост узла роя"));
+            let nid = dinet_node::swarm::NodeId::from_pubkey(
+                &dinet_crypto::Ed25519Signer::from_seed(&seed).pubkey(),
+            );
+            bridges.push(dinet_p2p::GossipBridge::spawn(nid, seed).expect("мост узла роя"));
         }
         let addrs: Vec<String> = bridges
             .iter()
@@ -203,7 +210,8 @@ mod tests {
         // следующим сетевым тестам под локом)
         let stop = Arc::new(AtomicBool::new(false));
         for id in 0..2u16 {
-            let mut n = Node::new(id, crate::WORLD_SEED, false);
+            let seed = [0x50u8.wrapping_add(id as u8); 32];
+            let mut n = Node::with_seed(seed, crate::WORLD_SEED, false);
             let mut b = bridges.remove(0);
             let st = stop.clone();
             std::thread::spawn(move || {
@@ -222,9 +230,19 @@ mod tests {
             core.add_peer(a).unwrap();
         }
         let note = core.net_probe().unwrap();
-        let pid = core.node.id;
         stop.store(true, Ordering::Relaxed); // волна набрана — тишина
-        assert!(note.contains(&format!("состав [0, 1, {pid}]")), "note: {note}");
+        let mut want = vec![
+            core.node.id,
+            dinet_node::swarm::NodeId::from_pubkey(
+                &dinet_crypto::Ed25519Signer::from_seed(&[0x50u8; 32]).pubkey(),
+            ),
+            dinet_node::swarm::NodeId::from_pubkey(
+                &dinet_crypto::Ed25519Signer::from_seed(&[0x51u8; 32]).pubkey(),
+            ),
+        ];
+        want.sort_unstable();
+        let want_s = format!("{want:?}");
+        assert!(note.contains(&format!("состав {want_s}")), "note: {note}");
         assert!(note.contains("3 узлов"), "note: {note}");
         assert_eq!(core.eras, 0, "probe не гонит эр");
         assert_eq!(core.cps, 0, "probe не трогает чек-пойнты");
@@ -232,7 +250,7 @@ mod tests {
         drop(core);
         let core = PhoneCore::open(&dir).unwrap();
         let s = core.swarm_stats();
-        assert!(s.contains(&format!("[0, 1, {pid}]")), "{s}");
+        assert!(s.contains(&want_s), "{s}");
         assert!(s.contains("видели 0 мин назад"), "{s}");
         // анонсерам — выйти (итерация ≤200мс), мостам — упасть: следующий
         // сетевой тест под локом начинает в тишине

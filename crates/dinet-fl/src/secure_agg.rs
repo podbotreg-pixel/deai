@@ -49,9 +49,9 @@ pub fn from_fx(v: i64) -> f32 {
 ///
 /// Поток — ОДИН на пару (dim·8 байт): O(n·dim) вместо O(n²·dim).
 pub fn client_share(
-    my_id: usize,
+    my_id: [u8; 32],
     x_sk: &[u8; 32],                       // мой X25519-секрет
-    peers: &[(usize, [u8; 32])],           // (id, X-pubkey) всех участников роя
+    peers: &[([u8; 32], [u8; 32])],        // (полный id, X-pubkey) всех участников
     update_fx: &[i64],
 ) -> Vec<i64> {
     let dim = update_fx.len();
@@ -61,7 +61,7 @@ pub fn client_share(
             continue;
         }
         // СЕКРЕТ ПАРЫ общий у обеих сторон: X25519(sk_i, pk_j) == X25519(sk_j, pk_i),
-        // поэтому поток маски — ОДИН и тот же; знак каноничен по id
+        // поэтому поток маски — ОДИН и тот же; знак каноничен по полному id
         let secret = x_pair_secret(x_sk, &pk_j);
         let s = prg_stream(&secret, dim * 8);
         let sign: i64 = if my_id < j { 1 } else { -1 };
@@ -94,12 +94,18 @@ mod tests {
     use super::*;
     use dinet_crypto::{x25519_from_seed, X25519Key};
 
-    /// X-ключи и список (id, pubkey) в духе узлов роя sim.
-    fn keys(n: usize) -> (Vec<X25519Key>, Vec<(usize, [u8; 32])>) {
+    /// (полный id, X-pubkey) участника роя.
+    type PeerKeys = Vec<([u8; 32], [u8; 32])>;
+
+    /// X-ключи и полные 32-байтные id в духе узлов роя sim.
+    fn keys(n: usize) -> (Vec<X25519Key>, PeerKeys) {
         let ks: Vec<X25519Key> =
             (0..n).map(|i| x25519_from_seed(&[i as u8; 32])).collect();
-        let peers: Vec<(usize, [u8; 32])> =
-            ks.iter().enumerate().map(|(i, k)| (i, k.pk)).collect();
+        let peers: Vec<([u8; 32], [u8; 32])> = ks
+            .iter()
+            .enumerate()
+            .map(|(i, k)| ([i as u8; 32], k.pk))
+            .collect();
         (ks, peers)
     }
 
@@ -110,7 +116,7 @@ mod tests {
         let updates: Vec<Vec<i64>> =
             (0..n).map(|i| vec![100 + 10 * i as i64; 4]).collect();
         let shares: Vec<Vec<i64>> = (0..n)
-            .map(|i| client_share(i, &ks[i].sk, &peers, &updates[i]))
+            .map(|i| client_share([i as u8; 32], &ks[i].sk, &peers, &updates[i]))
             .collect();
         let total = aggregate(&shares);
         let expect: Vec<i64> =
@@ -122,9 +128,9 @@ mod tests {
     fn individual_share_is_masked() {
         let (ks, peers) = keys(2);
         let upd = vec![0i64; 8]; // нулевой апдейт клиента
-        let share = client_share(0, &ks[0].sk, &peers, &upd);
+        let share = client_share([0u8; 32], &ks[0].sk, &peers, &upd);
         assert!(share.iter().any(|&x| x != 0), "нулевой апдейт скрыт маской");
-        let share2 = client_share(1, &ks[1].sk, &peers, &upd);
+        let share2 = client_share([1u8; 32], &ks[1].sk, &peers, &upd);
         assert_eq!(aggregate(&[share, share2]), vec![0i64; 8]);
     }
 
@@ -134,7 +140,7 @@ mod tests {
         // агрегатор видит только θ_0 + σ_01 (σ_01 неизвестен)
         let (ks, peers) = keys(2);
         let upd = vec![11i64; 4];
-        let share = client_share(0, &ks[0].sk, &peers, &upd);
+        let share = client_share([0u8; 32], &ks[0].sk, &peers, &upd);
         assert_ne!(share, upd, "без второй половины апдейт не восстановим");
     }
 
@@ -143,9 +149,9 @@ mod tests {
         // полный контур из ТРЁХ (пары (0,1),(0,2),(1,2)) → отмена
         let (ks, peers) = keys(3);
         let zero = vec![0i64; 2];
-        let s0 = client_share(0, &ks[0].sk, &peers, &zero);
-        let s1 = client_share(1, &ks[1].sk, &peers, &zero);
-        let s2 = client_share(2, &ks[2].sk, &peers, &zero);
+        let s0 = client_share([0u8; 32], &ks[0].sk, &peers, &zero);
+        let s1 = client_share([1u8; 32], &ks[1].sk, &peers, &zero);
+        let s2 = client_share([2u8; 32], &ks[2].sk, &peers, &zero);
         let total = aggregate(&[s0, s1, s2]);
         assert_eq!(total, vec![0i64; 2]);
     }

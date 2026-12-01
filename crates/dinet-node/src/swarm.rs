@@ -22,6 +22,7 @@
 // переписывать ради линта рискованно для бит-в-бит детерминизма.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 use std::collections::BTreeMap;
+use std::fmt;
 
 use dinet_crypto::{sha256, Ed25519Signer, Signer, Verifier};
 use dinet_fl::secure_agg::{aggregate, client_share, to_fx};
@@ -54,7 +55,75 @@ pub const PROXY_BASE_SEED: u64 = 0x50B;
 /// K carriers DSL на эру: логиты K×V = 512 байт i8 на узел за эру.
 pub const DSL_CARRIERS: usize = 64;
 
-pub type NodeId = u16;
+/// Полный 32-байтный адрес узла: это ЕГО ed25519-pubkey (самосертификация
+/// без отдельного поля id). 16-битных адресов в рое больше нет — подбор
+/// префикса не даёт занять чужой адрес, а один ключ = один узел.
+///
+/// `sim(n)` — детерминированный адрес для тестов/симуляции: pubkey ключа
+/// `[n as u8; 32]` (прежняя sim-схема). В проде id всегда личный pubkey.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct NodeId(pub [u8; 32]);
+
+impl NodeId {
+    pub const fn from_bytes(b: [u8; 32]) -> Self {
+        NodeId(b)
+    }
+
+    /// Адрес = ключ кадра: отдельной привязки id↔pubkey не нужно.
+    pub fn from_pubkey(pk: &[u8; 32]) -> Self {
+        NodeId(*pk)
+    }
+
+    /// Тестовый/симуляционный адрес (pubkey ключа `[n as u8; 32]`).
+    pub fn sim(n: u16) -> Self {
+        NodeId(sim_pubkey(n))
+    }
+
+    /// Короткая метка для логов/UI (НЕ идентичность и НЕ адрес).
+    pub fn short(&self) -> u16 {
+        u16::from_be_bytes([self.0[0], self.0[1]])
+    }
+
+    /// Первые 8 байт как число — детерминированные сиды математики.
+    pub fn hash_u64(&self) -> u64 {
+        u64::from_be_bytes([
+            self.0[0], self.0[1], self.0[2], self.0[3], self.0[4], self.0[5], self.0[6], self.0[7],
+        ])
+    }
+
+    /// Полный hex (темы/имена файлов — без коллизий префикса).
+    pub fn hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl From<u16> for NodeId {
+    fn from(n: u16) -> Self {
+        NodeId::sim(n)
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04x}", self.short())
+    }
+}
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:04x}", self.short())
+    }
+}
+
+/// pubkey sim-ключа `[n as u8; 32]` (прежняя схема; теперь это NodeId).
+pub(crate) fn sim_pubkey(n: u16) -> [u8; 32] {
+    Ed25519Signer::from_seed(&[n as u8; 32]).pubkey()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SimConfig {
@@ -129,6 +198,10 @@ pub struct Node {
     pub dp_releases: u32,
     /// sim-метка отравителя
     pub byz: bool,
+    /// Числовая метка sim-узла (для детерминированных батчей/сидов).
+    /// В проде None: математика сеется от полного NodeId. Это НЕ адрес
+    /// и не идентичность — только воспроизводимость тестов.
+    pub sim_label: Option<u16>,
     /// склад кусков чек-пойнтов (torrent): manifest_id → (манифест, куски).
     pub blobs: crate::blob_torrent::BlobStore,
     /// РЕАЛЬНЫЕ данные клиента (диалоги чата, dtype `Sample`): Some —
@@ -137,8 +210,8 @@ pub struct Node {
     pub batch_override: Option<Vec<Sample>>,
     /// X25519-секрет маскирования secure_agg, выведенный ИЗ ЛИЧНОГО
     /// ключа узла (единый ed25519 seed → RFC-конверсия в X25519;
-    /// dinet_crypto::x25519_from_ed25519_seed). Sim-узлы оставляют None —
-    /// ключи выводятся из id в peer_keys (см. peer_keys).
+    /// dinet_crypto::x25519_from_ed25519_seed). Есть у всех узлов:
+    /// sim-ключ выводится из своего seed, реальный — из личного.
     pub x_sk: Option<dinet_crypto::X25519Key>,
     /// КНИГА КЛЮЧЕЙ узла (v1: TOFU-волна состава --net заполняет реальными
     /// pubkey, id = произвол владельца ключа, самосертированный роя-адрес).
@@ -162,12 +235,16 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(id: NodeId, world_seed: u64, byz: bool) -> Node {
+    /// Sim/тестовый узел: ключ детерминирован из `[id as u8; 32]`, адрес
+    /// (`NodeId`) — pubkey этого ключа. `id` — только числовая метка для
+    /// воспроизводимости батчей, в провод она не попадает.
+    pub fn new(id: u16, world_seed: u64, byz: bool) -> Node {
+        let seed = [id as u8; 32];
+        let signer = Ed25519Signer::from_seed(&seed);
+        let nid = NodeId::from_pubkey(&signer.pubkey());
         Node {
-            id,
-            // РЕАЛЬНАЯ подпись: ed25519-dalek, seed = [id;32} (sim-вывод).
-            // В v1 настоящий рой клиент ГЕНЕРИРУЕТ ключ и обменивается pubkey.
-            signer: Box::new(Ed25519Signer::from_seed(&[id as u8; 32])),
+            id: nid,
+            signer: Box::new(signer),
             base: ToyBase::from_seed(world_seed),
             // ОБЩИЙ LoRA-init для всех узлов (FedIT-принцип: дельты узлов
             // сравнимы при усреднении только от одинаковой точки старта).
@@ -178,11 +255,10 @@ impl Node {
             dp_eps_spent: 0.0,
             dp_releases: 0,
             byz,
+            sim_label: Some(id),
             blobs: crate::blob_torrent::BlobStore::default(),
             batch_override: None,
-            // реальный клиент (webchat) перезаписывает из своего SEED;
-            // sim — fallback-вывод из id в peer_keys
-            x_sk: None,
+            x_sk: Some(dinet_crypto::x25519_from_ed25519_seed(&seed)),
             book: PeerBook::empty(),
             bars: BTreeMap::new(),
             // ОБЩИЙ init прокси у всех узлов (детерминизм реплик: одинаковые
@@ -191,14 +267,34 @@ impl Node {
         }
     }
 
+    /// РЕАЛЬНЫЙ узел: личный seed → ed25519-ключ, `NodeId` = pubkey.
+    /// Подпись, адрес и X25519-секрет выводятся из ОДНОГО seed — узел
+    /// не может «сменить id» без смены ключа.
+    pub fn with_seed(seed: [u8; 32], world_seed: u64, byz: bool) -> Node {
+        let signer = Ed25519Signer::from_seed(&seed);
+        let nid = NodeId::from_pubkey(&signer.pubkey());
+        let mut node = Node::new(0, world_seed, byz);
+        node.id = nid;
+        node.signer = Box::new(signer);
+        node.sim_label = None;
+        node.x_sk = Some(dinet_crypto::x25519_from_ed25519_seed(&seed));
+        node
+    }
+
+    /// Детерминированное число для сидов математики: sim-метка, иначе
+    /// первые 8 байт полного адреса.
+    pub fn det(&self) -> u64 {
+        self.sim_label.map(u64::from).unwrap_or_else(|| self.id.hash_u64())
+    }
+
     fn local_batch(&self, n: u32) -> Vec<Sample> {
         if let Some(real) = &self.batch_override {
             return real.clone();
         }
         if self.byz {
-            byz_batch(n, 9_001 + self.id as u64)
+            byz_batch(n, 9_001 + self.det())
         } else {
-            honesty_batch(n, 1_001 + self.id as u64)
+            honesty_batch(n, 1_001 + self.det())
         }
     }
 }
@@ -345,34 +441,19 @@ pub(crate) fn book_back(me: &mut Node, book: PeerBook, was_own: bool) {
 // СВОЙ голос вещающий узел считает прямо здесь (push себя).
 // ---------------------------------------------------------------------------
 
-/// Закодировать --net-бар: [u32 BE эра-номер][u16 BE минёр][0×26].
-/// Бар подписан ключом узла (кадр), состав самосертифицирован волной.
-pub fn era_bar_id(era: u32, miner: NodeId) -> [u8; 32] {
-    let mut id = [0u8; 32];
-    id[..4].copy_from_slice(&era.to_be_bytes());
-    id[4..6].copy_from_slice(&miner.to_be_bytes());
-    id
-}
-
-/// Разбор --net-бара: (эра-номер, минёр); None — посторонние байты.
-pub fn era_bar_split(era_id: &[u8; 32]) -> Option<(u32, NodeId)> {
-    if era_id[6..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    let n = u32::from_be_bytes([era_id[0], era_id[1], era_id[2], era_id[3]]);
-    let m = u16::from_be_bytes([era_id[4], era_id[5]]);
-    Some((n, m))
-}
-
 /// Бар ОДНОЙ ФАЗЫ (фаза 0 — приглашение к эре). Полного состава НЕ ждёт:
 /// приглашение должно ловиться и узлами БЕЗ материала (net_wait_bar).
+/// `era`/`miner` едут в кадре явно: полный 32-байтный минёр в 32 байта
+/// `era_id` больше не влезает, и хешировать их нельзя — приёмник должен
+/// разложить бар по ключу (эра, минёр, фаза).
 pub fn net_bar_one(
     me: &mut Node,
     transport: &mut dyn Transport,
-    era_id: [u8; 32],
+    era: u32,
+    miner: NodeId,
     phase: u8,
 ) {
-    let frame = sign_frame(me, MsgType::EraBar, Payload::EraBar { era_id, phase });
+    let frame = sign_frame(me, MsgType::EraBar, Payload::EraBar { era, miner: miner.0, phase });
     transport.send(crate::transport::CH_BARRIER, me.id, None, &frame);
 }
 
@@ -384,11 +465,12 @@ pub fn net_bar(
     me: &mut Node,
     all_ids: &[NodeId],
     transport: &mut dyn Transport,
-    era_id: [u8; 32],
+    era: u32,
+    miner: NodeId,
     phase: u8,
 ) -> bool {
-    net_bar_one(me, transport, era_id, phase);
-    net_wait_bar(me, all_ids, transport, era_id, phase)
+    net_bar_one(me, transport, era, miner, phase);
+    net_wait_bar(me, all_ids, transport, era, miner, phase)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,43 +497,41 @@ pub fn run_net_era(
     reg: &mut RegistryLog,
 ) -> EraReport {
     assert_eq!(mine.len(), 1, "сетевая эра многопроцессного клиента: 1 узел");
-    let bar_id = era_bar_id(era, miner);
-
     // фаза 0: минёр вещает приглашение (при начале эры), вошедший просто
     // отмечает участие — идемпотентно, лишний бар безвреден
-    net_bar(&mut mine[0], roster, transport, bar_id, 0);
+    net_bar(&mut mine[0], roster, transport, era, miner, 0);
 
     // --- ФАЗА A: локальный fit + публикация доли
     let _ = era_publish(mine, roster, transport, era, cfg, seed);
-    net_bar(&mut mine[0], roster, transport, bar_id, 1);
+    net_bar(&mut mine[0], roster, transport, era, miner, 1);
 
     // --- ФАЗЫ B+C: сбор долей → скрининг → (reveal) голоса; (masked) роли
     let mids = era_collect_and_vote(mine, roster, transport, era, cfg, None);
-    net_bar(&mut mine[0], roster, transport, bar_id, 2);
+    net_bar(&mut mine[0], roster, transport, era, miner, 2);
 
     // --- ФАЗА D: кворум/анонс (reveal), AggCommit + LazyAudit (masked)
     let mids = era_audit(mine, roster, transport, era, cfg, mids);
-    net_bar(&mut mine[0], roster, transport, bar_id, 3);
+    net_bar(&mut mine[0], roster, transport, era, miner, 3);
 
     // --- ФАЗА D+ (DSL/EFFEKT): пул carrier-логитов (публикация была в
     //     фазе A) → медиана роя → KD в общий адаптер. ДО отчёта: acc-
     //     отчёт отражает эффект.
     era_dsl_kd(mine, roster, transport, era, cfg);
-    net_bar(&mut mine[0], roster, transport, bar_id, 4);
+    net_bar(&mut mine[0], roster, transport, era, miner, 4);
 
     // --- ФАЗА E: отчёт (счётчики аудита дописываются в mids)
     let mut mids = mids;
     let mut reps = era_report(mine, roster, transport, era, cfg, &mut mids);
-    net_bar(&mut mine[0], roster, transport, bar_id, 5);
+    net_bar(&mut mine[0], roster, transport, era, miner, 5);
 
     // --- ФАЗА F: печать reveal-эры в реестр клиента (шов между рассылкой
     //     и сбором печатей держит бар: мост асинхронен)
     if (era + 1).is_multiple_of(cfg.reveal_every) {
         era_notary_seal(mine, roster, transport, era, cfg, &mids, std::slice::from_mut(reg));
-        net_bar(&mut mine[0], roster, transport, bar_id, 6);
+        net_bar(&mut mine[0], roster, transport, era, miner, 6);
         era_notary_collect(mine, roster, transport, era, cfg, &mids, std::slice::from_mut(reg));
     }
-    net_bar(&mut mine[0], roster, transport, bar_id, 7);
+    net_bar(&mut mine[0], roster, transport, era, miner, 7);
     // Бар-дальнобойщик этой эры отработал: записи эры ≤ текущей ушли,
     // будущие эры живут до их времени (накопитель не растёт).
     mine[0].bars.retain(|(en, _, _), _| *en > era);
@@ -465,22 +545,22 @@ pub fn net_wait_bar(
     me: &mut Node,
     all_ids: &[NodeId],
     transport: &mut dyn Transport,
-    era_id: [u8; 32],
+    era: u32,
+    miner: NodeId,
     phase: u8,
 ) -> bool {
-    let (n, m) = era_bar_split(&era_id).expect("бар-ключ от era_bar_id (эра, минёр)");
     let want = all_ids.len().max(1);
     for attempt in 0..WIRE_ATTEMPTS {
         bar_absorb(me, all_ids, transport.collect(crate::transport::CH_BARRIER, me.id));
         // свой голос учтён сам (GossipLink не отражает собственные кадры)
-        if bars_ready(me, n, m, phase, want) {
+        if bars_ready(me, era, miner, phase, want) {
             return true;
         }
         if attempt + 1 < WIRE_ATTEMPTS {
             std::thread::sleep(std::time::Duration::from_millis(WIRE_ATTEMPT_MS));
         }
     }
-    bars_ready(me, n, m, phase, want)
+    bars_ready(me, era, miner, phase, want)
 }
 
 /// Пополнить накопитель баров (БЕЗ потерь: любой увиденный бар остаётся
@@ -488,12 +568,10 @@ pub fn net_wait_bar(
 /// соседние фазы и будущие приглашения; раньше дрейн их уничтожал).
 pub fn bar_absorb(me: &mut Node, all_ids: &[NodeId], wire: Vec<Vec<u8>>) {
     for (nid, pl) in decode_with_book(me, all_ids, wire) {
-        if let Payload::EraBar { era_id, phase } = pl {
-            if let Some((en, em)) = era_bar_split(&era_id) {
-                let v = me.bars.entry((en, em, phase)).or_default();
-                if !v.contains(&nid) {
-                    v.push(nid);
-                }
+        if let Payload::EraBar { era, miner, phase } = pl {
+            let v = me.bars.entry((era, NodeId(miner), phase)).or_default();
+            if !v.contains(&nid) {
+                v.push(nid);
             }
         }
     }
@@ -521,12 +599,10 @@ pub(crate) fn peer_book_ids(ids: &[NodeId]) -> PeerBook {
         collisions: 0,
     };
     for &id in ids {
-        let s = Ed25519Signer::from_seed(&[id as u8; 32]);
-        let pub_bytes = s.pubkey();
-        if let Some(v) = dinet_crypto::Ed25519Verifier::new(pub_bytes) {
-            b.verifiers.insert(pub_bytes, Box::new(v));
-            b.nid_by_sender.insert(pub_bytes, id);
-            b.sender_by_nid.insert(id, pub_bytes);
+        if let Some(v) = dinet_crypto::Ed25519Verifier::new(id.0) {
+            b.verifiers.insert(id.0, Box::new(v));
+            b.nid_by_sender.insert(id.0, id);
+            b.sender_by_nid.insert(id, id.0);
         }
     }
     b
@@ -829,9 +905,9 @@ pub fn era_publish(
     // X25519-ключи роя: парный секрет secure_agg v1 = РЕАЛЬНЫЙ Диффи-Хеллман
     // (маскирование от ЛИЧНЫХ ed25519-ключей узлов, а не sim-вывода)
     let xk = peer_keys(all_ids, mine);
-    let peers: Vec<(usize, [u8; 32])> = all_ids
+    let peers: Vec<([u8; 32], [u8; 32])> = all_ids
         .iter()
-        .filter_map(|&id| xk.get(&id).map(|k| (id as usize, k.pk)))
+        .filter_map(|&id| xk.get(&id).map(|k| (id.0, k.pk)))
         .collect();
     // ε одного индивидуального reveal-релиза (Δ = 2·max_norm: замена
     // одного сэмпла меняет клипованную дельту не больше чем на 2·норму).
@@ -840,8 +916,9 @@ pub fn era_publish(
     for node in mine.iter_mut() {
         let batch = node.local_batch(64);
         let max_norm = if node.byz { 1_000_000.0 } else { cfg.max_norm };
+        // u64-арифметика: sim-метка или полный id, без усечения до u32.
         let rng_seed =
-            seed ^ era.wrapping_mul(0x9E37_79B9).wrapping_mul(7 + node.id as u32) as u64;
+            seed ^ (era as u64).wrapping_mul(0x9E37_79B9).wrapping_mul(7 + node.det());
         let mut rng = Lcg::new(rng_seed);
         let fit = local_fit(
             &node.base,
@@ -877,7 +954,9 @@ pub fn era_publish(
             }
         } else {
             let sk = &xk[&node.id].sk;
-            let share = client_share(node.id as usize, sk, &peers, &fx);
+            let share = client_share(node.id.0, sk, &peers, &fx);
+            let mut nonce = [0u8; 16];
+            nonce.copy_from_slice(&node.id.0[..16]);
             let frame = sign_frame(
                 node,
                 MsgType::UpdShare,
@@ -885,7 +964,7 @@ pub fn era_publish(
                     era_id: ehash,
                     agg_id: ehash,
                     c_share: fx_to_bytes(&share),
-                    nonce: [node.id as u8; 16],
+                    nonce,
                 },
             );
             transport.send(CH_SHARES, node.id, None, &frame);
@@ -1386,7 +1465,7 @@ pub fn era_dsl_publish(
         let max_norm = if mine[idx].byz { 1_000_000.0 } else { cfg.max_norm };
         // rng-волна прокси: детерминированная от (эра, id) — реплики совпадают
         let mut rng = Lcg::new(
-            0xD15A_1C22 ^ ((era as u64) << 24) ^ (mine[idx].id as u64).wrapping_mul(7_919),
+            0xD15A_1C22 ^ ((era as u64) << 24) ^ mine[idx].det().wrapping_mul(7_919),
         );
         let fit = local_fit(
             &pbase,
@@ -1558,43 +1637,29 @@ fn apply_delta(replica: LoRAAdapter, agg_delta: &[f32]) -> LoRAAdapter {
     out
 }
 
-/// X25519-ключи роя: sk — ТОЛЬКО свой (x_sk реального клиента; маски пары
-/// вычисляет сам создатель, чужого sk он никогда не знает), pk пары —
-/// Монтгомери-конверсия Ed25519-pubkey (в кадре он уже летит как sender).
-/// Приоритет вывода: 1) real x_sk узла (v1-ключ webchat), 2) Ed25519-pubkey
-/// из КНИГИ узла (TOFU-волна состава --net) через x25519_pk_from_ed25519,
-/// 3) sim-вывод из id (книга пуста — прежнее поведение).
+/// X25519-ключи роя: sk — ТОЛЬКО свой (x_sk узла; маски пары вычисляет
+/// сам создатель, чужого sk он никогда не знает), pk пары — Монтгомери-
+/// конверсия Ed25519-pubkey. `NodeId` теперь САМ pubkey, поэтому книга
+/// ключей для этого не нужна; собственный секрет есть у каждого Node.
 fn peer_keys(
     all_ids: &[NodeId],
-    reals: &[Node], // узлы с реальными личными ключами (клиенты роя)
+    reals: &[Node], // узлы с личными ключами (клиенты роя)
 ) -> BTreeMap<NodeId, dinet_crypto::X25519Key> {
     let mut sk_own: BTreeMap<NodeId, dinet_crypto::X25519Key> = BTreeMap::new();
-    let mut pk_book: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
     for n in reals {
         if let Some(k) = &n.x_sk {
             sk_own.insert(n.id, k.clone());
         }
-        // книги согласованы волной (каждая — весь состав): заносим только
-        // ещё неизвестных — первый написавший и остаётся
-        for (&pk_b, &nid) in n.book.nid_by_sender.iter() {
-            pk_book.entry(nid).or_insert(pk_b);
-        }
     }
     all_ids
         .iter()
-        .map(|&id| {
-            let k = if let Some(k) = sk_own.get(&id) {
-                k.clone()
-            } else if let Some(&ed) = pk_book.get(&id) {
-                // маска пары требует только pk чужого: DH(мой_sk, peer_pk)
-                match dinet_crypto::x25519_pk_from_ed25519(&ed) {
-                    Some(pk) => dinet_crypto::X25519Key { sk: [0u8; 32], pk },
-                    None => dinet_crypto::x25519_from_ed25519_seed(&[id as u8; 32]),
-                }
-            } else {
-                dinet_crypto::x25519_from_ed25519_seed(&[id as u8; 32])
-            };
-            (id, k)
+        .filter_map(|&id| {
+            if let Some(k) = sk_own.get(&id) {
+                return Some((id, k.clone()));
+            }
+            // маска пары требует только pk чужого: DH(мой_sk, peer_pk)
+            let pk = dinet_crypto::x25519_pk_from_ed25519(&id.0)?;
+            Some((id, dinet_crypto::X25519Key { sk: [0u8; 32], pk }))
         })
         .collect()
 }
@@ -1783,15 +1848,15 @@ mod tests {
         let key_b = Ed25519Signer::from_seed(&[0xB2u8; 32]);
         let (pub_a, pub_b) = (key_a.pubkey(), key_b.pubkey());
         let mut book = PeerBook::empty();
-        assert!(book.enroll(pub_a, Some(5)), "первый ключ на id 5 заносится");
-        assert!(!book.enroll(pub_b, Some(5)), "второй ключ на id 5 отвергнут");
+        assert!(book.enroll(pub_a, Some(NodeId::sim(5))), "первый ключ на id 5 заносится");
+        assert!(!book.enroll(pub_b, Some(NodeId::sim(5))), "второй ключ на id 5 отвергнут");
         assert_eq!(book.collisions(), 1);
         assert_eq!(book.len(), 1, "чужой ключ не попал в книгу");
         assert!(book.knows(&pub_a) && !book.knows(&pub_b));
         // тот же ключ сменил id — легально, обратная привязка обновлена
-        assert!(book.enroll(pub_a, Some(6)));
+        assert!(book.enroll(pub_a, Some(NodeId::sim(6))));
         assert_eq!(book.collisions(), 1);
-        assert!(book.enroll(pub_b, Some(5)), "id 5 освободился вместе со сменой");
+        assert!(book.enroll(pub_b, Some(NodeId::sim(5))), "id 5 освободился вместе со сменой");
         assert_eq!(book.len(), 2);
     }
 
@@ -1911,7 +1976,7 @@ mod tests {
         );
         let mid = tampered.len() / 2;
         tampered[mid] ^= 0xFF;
-        mesh.send(CH_SHARES, 1, Some(0), &tampered);
+        mesh.send(CH_SHARES, NodeId::sim(1), Some(NodeId::sim(0)), &tampered);
         let good = sign_frame(
             &nodes[1],
             MsgType::RobustInput,
@@ -1922,11 +1987,11 @@ mod tests {
                 steps: 90,
             },
         );
-        mesh.send(CH_SHARES, 1, Some(0), &good);
+        mesh.send(CH_SHARES, NodeId::sim(1), Some(NodeId::sim(0)), &good);
 
         let mut me = Node::new(0, 7, false);
         let book = peer_book(&nodes);
-        let wire = mesh.collect(CH_SHARES, 0);
+        let wire = mesh.collect(CH_SHARES, NodeId::sim(0));
         let payloads = decode_frames(&mut me, &book, wire);
         assert_eq!(me.rejected_frames, 1, "подделка отброшена");
         assert_eq!(payloads.len(), 1, "подлинный кадр принят");
@@ -1941,7 +2006,7 @@ mod tests {
         // recreate same stream через партицию
         let mut mesh = crate::transport::MeshTransport::new(6);
         let mut nodes: Vec<Node> = (0..6).map(|i| Node::new(i as u16, 7, false)).collect();
-        let ids: Vec<NodeId> = (0..6).map(|i| i as u16).collect();
+        let ids: Vec<NodeId> = (0..6).map(|i| NodeId::sim(i as u16)).collect();
         for era in 0..4u32 {
             let rep = run_era_partition(&mut nodes, &ids, &mut mesh, era, &cfg, 2026)
                 .remove(0);
@@ -1968,7 +2033,7 @@ mod tests {
 
         let mut a: Vec<Node> = (0..3).map(|i| Node::new(i as u16, 7, false)).collect();
         let mut b: Vec<Node> = (3..6).map(|i| Node::new(i as u16, 7, false)).collect();
-        let ids: Vec<NodeId> = (0..6).map(|i| i as u16).collect();
+        let ids: Vec<NodeId> = (0..6).map(|i| NodeId::sim(i as u16)).collect();
         let mut shared = crate::transport::MeshTransport::new(6);
         for era in 0..4u32 {
             era_publish(&mut a, &ids, &mut shared, era, &cfg, 5);
@@ -2014,17 +2079,20 @@ mod tests {
         );
     }
 
-    /// Код --net-бара: эра-номер и минёр — бит-в-бит roundtrip; посторонние
-    /// байты в хвосте бракуются (бар с чужим payload не эра).
+    /// EraBar v2: эра и ПОЛНЫЙ 32-байтный минёр едут явными полями —
+    /// roundtrip без хешей и без потери id.
     #[test]
-    fn era_bar_id_roundtrip() {
-        let id = era_bar_id(7, 9021);
-        assert_eq!(era_bar_split(&id), Some((7, 9021)));
-        let mut other = id;
-        other[20] = 1;
-        assert!(era_bar_split(&other).is_none(), "мусор в хвосте принят");
-        // нулевой номер и минёр-ноль допустимы
-        assert_eq!(era_bar_split(&era_bar_id(0, 0)), Some((0, 0)));
+    fn era_bar_payload_roundtrip() {
+        let n = Node::new(1, 7, false);
+        let miner = NodeId::sim(9021);
+        let bytes = sign_frame(
+            &n,
+            MsgType::EraBar,
+            Payload::EraBar { era: 7, miner: miner.0, phase: 3 },
+        );
+        let f = Frame::decode(&bytes).expect("кадр бара");
+        assert_eq!(f.payload, Payload::EraBar { era: 7, miner: miner.0, phase: 3 });
+        assert_eq!(f.sender, n.id.0, "sender кадра = полный NodeId");
     }
 
     /// СЕТЬ-БАРЬЕР: три in-process узла синхронизируют фазу MeshTransport'ом.
@@ -2037,38 +2105,38 @@ mod tests {
         let mut nodes: Vec<Node> = (0..3).map(|i| Node::new(i, 7, false)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let mut t = MeshTransport::new(3);
-        let era = era_bar_id(4, 2);
-        let other = era_bar_id(5, 0);
+        let era = (4u32, NodeId::sim(2));
+        let other = (5u32, NodeId::sim(0));
 
         // ЧУЖАЯ эра баров не имеет: барьер пуст
-        let empty = net_wait_bar(&mut nodes[0], &ids, &mut t, other, 3);
+        let empty = net_wait_bar(&mut nodes[0], &ids, &mut t, other.0, other.1, 3);
         assert!(!empty, "посторонняя эра не должна проходить барьер");
 
         // полный состав фазы 3 эры 4: все вещают, все дожидаются
         for n in nodes.iter_mut() {
-            net_bar_one(n, &mut t, era, 3);
+            net_bar_one(n, &mut t, era.0, era.1, 3);
         }
         let full = nodes
             .iter_mut()
-            .map(|n| net_wait_bar(n, &ids, &mut t, era, 3))
+            .map(|n| net_wait_bar(n, &ids, &mut t, era.0, era.1, 3))
             .collect::<Vec<_>>();
         assert_eq!(full, vec![true, true, true], "фаза не собрала состав");
 
         // фаза 0 ДРУГОЙ эры: приглашение тоже проходит барьер полного состава
         for n in nodes.iter_mut() {
-            net_bar_one(n, &mut t, other, 0);
+            net_bar_one(n, &mut t, other.0, other.1, 0);
         }
         let full = nodes
             .iter_mut()
-            .map(|n| net_wait_bar(n, &ids, &mut t, other, 0))
+            .map(|n| net_wait_bar(n, &ids, &mut t, other.0, other.1, 0))
             .collect::<Vec<_>>();
         assert_eq!(full, vec![true, true, true], "фаза 0 не собралась");
 
         // фаза 1 эры 4 не приходит после сбора фазы 0 эры 5: счёт эры строгий
         for n in nodes.iter_mut() {
-            net_bar_one(n, &mut t, other, 1);
+            net_bar_one(n, &mut t, other.0, other.1, 1);
         }
-        let wrong = net_wait_bar(&mut nodes[0], &ids, &mut t, era, 0);
+        let wrong = net_wait_bar(&mut nodes[0], &ids, &mut t, era.0, era.1, 0);
         assert!(!wrong, "бары чужой эры текут в барьер прошлой");
     }
 
@@ -2082,13 +2150,13 @@ mod tests {
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         assert!(nodes.iter().all(|n| n.book.is_empty()), "sim без книги");
         let mut t = MeshTransport::new(2);
-        let era = era_bar_id(0, 0);
+        let era = (0u32, NodeId::sim(0));
         for n in nodes.iter_mut() {
-            net_bar_one(n, &mut t, era, 1);
+            net_bar_one(n, &mut t, era.0, era.1, 1);
         }
         let full = nodes
             .iter_mut()
-            .map(|n| net_wait_bar(n, &ids, &mut t, era, 1))
+            .map(|n| net_wait_bar(n, &ids, &mut t, era.0, era.1, 1))
             .collect::<Vec<_>>();
         assert_eq!(full, vec![true, true], "sim-барьер сломан");
     }

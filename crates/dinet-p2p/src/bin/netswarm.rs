@@ -19,7 +19,10 @@ fn main() -> Result<(), String> {
     let bm: dinet_p2p::swarm_net::BatchMaker = std::sync::Arc::new(|id, era| {
         dinet_fl::toy_llm::toy_world::honesty_batch(
             40,
-            5_000 + id as u64 * 97 + era as u64 * 131 + 409,
+            5_000u64
+                .wrapping_add(id.hash_u64().wrapping_mul(97))
+                .wrapping_add(era as u64 * 131)
+                .wrapping_add(409),
         )
     });
     let run = dinet_p2p::swarm_net::run_network_client_eras(n, eras, 3, false, bm, true)?;

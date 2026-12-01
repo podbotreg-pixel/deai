@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn replicates_experience_and_instruction() {
         let mut nodes: Vec<SwarmNode> =
-            (0..4usize).map(|i| SwarmNode::new(i as NodeId, 7, false)).collect();
+            (0..4usize).map(|i| SwarmNode::new(i as u16, 7, false)).collect();
         let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
         let dir = tmpdir("repl");
         let mut stores: Vec<InfoStore> = (0..4)

@@ -75,7 +75,7 @@ fn main() {
     } else {
         k
     };
-    let all_ids: Vec<NodeId> = (0..n_nodes as u16).collect();
+    let all_ids: Vec<NodeId> = (0..n_nodes).map(|i| NodeId::sim(i as u16)).collect();
     let n_byz = ((n_nodes as f32) * cfg.byzantine_pct) as usize;
     let mut mine: Vec<Node> = (mine_start..mine_start + mine_len as u16)
         .map(|id| Node::new(id, 7, (id as usize) < n_byz))
@@ -101,7 +101,7 @@ fn main() {
         let reports = era_tally(&mut mine, &all_ids, &mut spool, era, &cfg, mids);
         barrier(&dir, era, "announce", pid, procs);
         for (i, r) in reports.iter().enumerate() {
-            println!("{}", fmt_rep(pid, mine_start + i as u16, r));
+            println!("{}", fmt_rep(pid, mine[i].id, r));
         }
         // после announce-барьера все прочли всё — можно чистить спул
         barrier(&dir, era, "sweep", pid, procs);
