@@ -21,7 +21,7 @@
 // tuple-структуры и драйверные API с большим числом аргументов — намеренный выбор;
 // переписывать ради линта рискованно для бит-в-бит детерминизма.
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use dinet_crypto::{sha256, Ed25519Signer, Signer, Verifier};
@@ -36,6 +36,7 @@ use dinet_fl::{krum_select, norm2, Lcg};
 use dinet_proto::{Frame, MsgType, Payload, SENDER_LEN};
 
 use crate::registry_phase::{era_notary_collect, era_notary_seal};
+use crate::reputation::{check_pot, PeerRep, POT_BAN_FAULTS};
 use crate::transport::{Transport, CH_ANNOUNCE, CH_CARRIER, CH_LAZY, CH_SHARES, CH_VOTES};
 use dinet_registry::RegistryLog;
 
@@ -187,7 +188,10 @@ pub struct Node {
     pub signer: Box<dyn Signer>,
     pub base: ToyBase,
     pub adapter: LoRAAdapter,
-    pub rep: f32,
+    /// ЛОКАЛЬНАЯ карта доверия к пирам (P1): PoT-lite, скрининг, голоса,
+    /// аудиты. Не консенсус и не переносится на провод; каждый узел
+    /// обновляет её из собранных подписанных кадров. Пустая у новичка.
+    pub reps: BTreeMap<NodeId, PeerRep>,
     /// hash последнего принятого чек-пойнта (цепочка parent_id)
     pub last_cp: [u8; 32],
     /// сколько подделанных кадров выбрасывал этот узел
@@ -249,7 +253,7 @@ impl Node {
             // ОБЩИЙ LoRA-init для всех узлов (FedIT-принцип: дельты узлов
             // сравнимы при усреднении только от одинаковой точки старта).
             adapter: LoRAAdapter::lora_init(42),
-            rep: 0.0,
+            reps: BTreeMap::new(),
             last_cp: [0u8; 32],
             rejected_frames: 0,
             dp_eps_spent: 0.0,
@@ -285,6 +289,21 @@ impl Node {
     /// первые 8 байт полного адреса.
     pub fn det(&self) -> u64 {
         self.sim_label.map(u64::from).unwrap_or_else(|| self.id.hash_u64())
+    }
+
+    /// Локальная репутация пира; неизвестный ключ — нейтральный новичок.
+    pub fn rep_of(&self, id: NodeId) -> PeerRep {
+        self.reps.get(&id).copied().unwrap_or_default()
+    }
+
+    /// Вес голоса пира в локальном кворуме (1..=3).
+    pub fn vote_weight(&self, id: NodeId) -> u32 {
+        self.rep_of(id).vote_weight()
+    }
+
+    /// Мутабельная запись репутации: событие само двигает затухание по эре.
+    fn rep_mut(&mut self, id: NodeId) -> &mut PeerRep {
+        self.reps.entry(id).or_default()
     }
 
     fn local_batch(&self, n: u32) -> Vec<Sample> {
@@ -621,6 +640,9 @@ pub struct RevealEntry {
     pub node: NodeId,
     pub delta: Vec<f32>,
     pub norm: f32,
+    /// Заявленные шаги локального обучения (PoT-lite; проверяется в
+    /// `era_collect_and_vote`, а не принимается на веру).
+    pub steps: u32,
 }
 
 /// Отчёт эпохи (репортёр — узел 0 как один из равных).
@@ -630,6 +652,10 @@ pub struct EraReport {
     pub was_reveal: bool,
     pub contributors: usize,
     pub dropped: Vec<NodeId>,
+    /// Отбракованные PoT-lite: ложные `steps`/нечисловые значения или
+    /// локальный бан после серии нарушений. Входят и в `dropped`;
+    /// отдельный список — для логов/аудита.
+    pub pot_bad: Vec<NodeId>,
     pub checkpoint_id: Option<[u8; 32]>,
     pub accuracy_before: f32,
     pub accuracy_after: f32,
@@ -644,6 +670,10 @@ pub struct EraReport {
     /// lazy-audit: сколько pass/fail-вердиктов узел видел (masked-эры).
     pub audits_pass: u8,
     pub audits_fail: u8,
+    /// Локальная карта доверия после эры (наблюдаемость): проверенные
+    /// (`score ≥ TRUSTED_SCORE`) и наказанные (`score < 0`) ключи.
+    pub trusted_peers: usize,
+    pub penalized_peers: usize,
 }
 
 #[must_use]
@@ -861,6 +891,8 @@ pub enum EraRole {
 pub struct MidNode {
     pub contributors: usize,
     pub dropped: Vec<NodeId>,
+    /// Отбракованные PoT-lite/локально забаненные (отдельно от norm/Krum).
+    pub pot_bad: Vec<NodeId>,
     pub agg_delta: Vec<f32>,
     pub mean_norm: f32,
     pub masked_ok: bool,
@@ -1013,18 +1045,30 @@ pub fn era_collect_and_vote(
                 Payload::UpdShare { era_id, c_share, .. } if *era_id == ehash && !was_reveal => {
                     shares.push(ShareEntry { node: *nid, fx: bytes_to_fx(c_share) })
                 }
-                Payload::RobustInput { era_id, delta, norm, .. }
+                Payload::RobustInput { era_id, delta, norm, steps }
                     if *era_id == ehash && was_reveal && delta.len() == LoRAAdapter::num_params() => {
-                    reveals.push(RevealEntry { node: *nid, delta: delta.clone(), norm: *norm })
+                    reveals.push(RevealEntry {
+                        node: *nid,
+                        delta: delta.clone(),
+                        norm: *norm,
+                        steps: *steps,
+                    })
                 }
                 _ => {}
             }
         }
         shares.sort_by_key(|s| s.node);
+        // Один ключ — один share: повторная маска от того же ключа ломала бы
+        // secure-agg (сумма масок перестаёт обнуляться).
+        shares.dedup_by_key(|s| s.node);
         reveals.sort_by_key(|r| r.node);
+        // Один ключ — один вклад эры: повторный кадр (FileSpool/ретрансляция)
+        // не должен удваивать вес в медиане/Krum.
+        reveals.dedup_by_key(|r| r.node);
         let mut mid = MidNode {
             contributors: 0,
             dropped: Vec::new(),
+            pot_bad: Vec::new(),
             agg_delta: vec![0.0; LoRAAdapter::num_params()],
             mean_norm: 0.0,
             masked_ok: true,
@@ -1045,8 +1089,52 @@ pub fn era_collect_and_vote(
             } else {
                 reveals.iter().map(|r| r.norm).sum::<f32>() / reveals.len() as f32
             };
-            let (accepted, dropped, agg_delta) = robust_screen(&reveals, cfg);
+            // PoT-lite: заявленная работа проверяется ДО robust-скрининга.
+            // Невалидный кадр не влияет на медиану/Krum и получает минус;
+            // честный `steps == 0` (новичок без материала) не наказывается,
+            // но и work-кредита не даёт.
+            let mut valid: Vec<RevealEntry> = Vec::with_capacity(reveals.len());
+            let mut pot_bad: Vec<NodeId> = Vec::new();
+            let mut worked: BTreeSet<NodeId> = BTreeSet::new();
+            for r in &reveals {
+                if mine[idx].rep_of(r.node).pot_faults >= POT_BAN_FAULTS {
+                    // ключ уже доказанно лгал о работе — вклад не принимаем
+                    pot_bad.push(r.node);
+                    continue;
+                }
+                match check_pot(r.steps, r.norm, &r.delta, cfg.train_steps) {
+                    Ok(()) => {
+                        let did_work = r.steps > 0;
+                        mine[idx].rep_mut(r.node).pot_valid(era, did_work);
+                        if did_work {
+                            worked.insert(r.node);
+                        }
+                        valid.push(r.clone());
+                    }
+                    Err(_) => {
+                        // причина (`PotError::reason`) доступна диагностике;
+                        // на провод она не уходит — важен сам факт нарушения
+                        mine[idx].rep_mut(r.node).pot_invalid(era);
+                        pot_bad.push(r.node);
+                    }
+                }
+            }
+            let (accepted, mut dropped, agg_delta) = robust_screen(&valid, cfg);
+            for &id in &accepted {
+                if worked.contains(&id) {
+                    mine[idx].rep_mut(id).screen_accepted(era);
+                }
+            }
+            for &id in &dropped {
+                if worked.contains(&id) {
+                    mine[idx].rep_mut(id).screen_dropped(era);
+                }
+            }
+            dropped.extend(pot_bad.iter().copied());
+            dropped.sort_unstable();
+            dropped.dedup();
             mid.contributors = accepted.len();
+            mid.pot_bad = pot_bad;
             mid.dropped = dropped;
             mid.agg_delta = agg_delta;
             mid.mean_norm = mean_norm;
@@ -1172,30 +1260,53 @@ pub fn era_audit(
             // broadcast'ах копит кадры до sweep — LazyAudit/AggCommit
             // добавляют файлы на тот же канал).
             let my_hash = mids[idx].vote.as_ref().map(|v| v.candhash);
-            let mut accepts = 0usize;
-            let mut seen_votes = 0usize;
+            // Один ключ — один голос. Карта заодно отсекает повторы кадров
+            // (FileSpool/ретрансляция) и эквивокацию: любой fail от того же
+            // ключа трактуется консервативно как fail.
+            let mut votes: BTreeMap<NodeId, bool> = BTreeMap::new();
             // мост асинхронен: копим голоса до полного состава роя
             for attempt in 0..WIRE_ATTEMPTS {
                 let wire = transport.collect(CH_VOTES, mine[idx].id);
                 let payloads = decode_with_book(&mut mine[idx], all_ids, wire);
-                for (_nid, pl) in payloads.iter() {
+                for (nid, pl) in payloads.iter() {
                     if let Payload::EvalVote { checkpoint_id, pass_at_k, .. } = pl {
                         if Some(checkpoint_id) == my_hash.as_ref() {
-                            seen_votes += 1;
-                            if *pass_at_k == 100 {
-                                accepts += 1;
-                            }
+                            let ok = *pass_at_k == 100;
+                            votes.entry(*nid).and_modify(|v| *v &= ok).or_insert(ok);
                         }
                     }
                 }
-                if seen_votes >= all_ids.len() {
+                if votes.len() >= all_ids.len() {
                     break;
                 }
                 if attempt + 1 < WIRE_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(WIRE_ATTEMPT_MS));
                 }
             }
-            let quorum = accepts * 3 >= seen_votes.max(1) * 2;
+            // Репутация взвешивает ЛОКАЛЬНЫЙ кворум: проверенный ключ
+            // считается до 3 раз, новичок/подозрительный — 1. Голос не
+            // обнуляется никогда, чтобы шторм свежих ключей не срывал кворум.
+            let mut accepts_w = 0u64;
+            let mut seen_w = 0u64;
+            for (&nid, &ok) in &votes {
+                let w = u64::from(mine[idx].vote_weight(nid));
+                seen_w += w;
+                if ok {
+                    accepts_w += w;
+                }
+            }
+            let quorum = accepts_w * 3 >= seen_w.max(1) * 2;
+            // Репутацию двигаем только по ПОЛНОМУ набору голосов: частичный
+            // сбор не должен наказывать честных за «несовпадение» с кворумом
+            // из-за потери кадров.
+            if votes.len() >= all_ids.len() {
+                for (&nid, &ok) in &votes {
+                    if nid == mine[idx].id {
+                        continue; // своя репутация не влияет на свой же голос
+                    }
+                    mine[idx].rep_mut(nid).vote(era, ok == quorum);
+                }
+            }
             if let Some(mv) = mids[idx].vote.clone() {
                 if quorum && mv.accept {
                     mine[idx].adapter = apply_delta(mine[idx].adapter.clone(), &mv.agg_delta);
@@ -1315,42 +1426,70 @@ pub fn era_report(
         } else {
             // masked-эра: LazyAudit-кворум от аудиторов (свой канал CH_LAZY:
             // аудиторы все отсылают в D, до E — частичный drain невозможен;
-            // аудиторы видят и свой вердикт — broadcast включает автора)
-            let panel = crate::roles::auditors_for(all_ids, era, cfg.audit_pct).len();
-            let mut pass = 0u8;
-            let mut fail = 0u8;
+            // аудиторы видят и свой вердикт — broadcast включает автора).
+            // Считаются ТОЛЬКО голоса панели этой эры и только один вердикт
+            // на ключ: иначе посторонний/повторный LazyAudit накручивал бы
+            // pass/fail мимо ролей.
+            let panel_ids = crate::roles::auditors_for(all_ids, era, cfg.audit_pct);
+            let panel = panel_ids.len();
+            let mut verdicts: BTreeMap<NodeId, bool> = BTreeMap::new();
             // мост асинхронен: копим вердикты до полной панели аудиторов
             for attempt in 0..WIRE_ATTEMPTS {
                 let wire = transport.collect(CH_LAZY, mine[idx].id);
                 let payloads = decode_with_book(&mut mine[idx], all_ids, wire);
-                for (_nid, pl) in payloads.iter() {
+                for (nid, pl) in payloads.iter() {
                     if let Payload::LazyAudit { checkpoint_id, verdict, .. } = pl {
                         if let Some(h) = mids[idx].agg_hash {
-                            if checkpoint_id == &h {
-                                if *verdict {
-                                    pass = pass.saturating_add(1);
-                                } else {
-                                    fail = fail.saturating_add(1);
-                                }
+                            if checkpoint_id == &h && panel_ids.contains(nid) {
+                                verdicts
+                                    .entry(*nid)
+                                    .and_modify(|v| *v &= *verdict)
+                                    .or_insert(*verdict);
                             }
                         }
                     }
                 }
-                if usize::from(pass) + usize::from(fail) >= panel {
+                if verdicts.len() >= panel {
                     break;
                 }
                 if attempt + 1 < WIRE_ATTEMPTS {
                     std::thread::sleep(std::time::Duration::from_millis(WIRE_ATTEMPT_MS));
                 }
             }
-            mids[idx].n_audits_pass = pass;
-            mids[idx].n_audits_fail = fail;
+            let pass_n = verdicts.values().filter(|v| **v).count();
+            let fail_n = verdicts.len() - pass_n;
+            mids[idx].n_audits_pass = u8::try_from(pass_n).unwrap_or(u8::MAX);
+            mids[idx].n_audits_fail = u8::try_from(fail_n).unwrap_or(u8::MAX);
             // masked-эра: «агрегация эры честна» — по кворуму аудиторов
             // (панель ≥3: одиночный byz-аудитор не решает, а byz-агрегатор
             // ловится). Агрегатор тоже опирается на аудиторский кворум.
-            mids[idx].masked_ok = mids[idx].agg_hash.is_some()
-                && mids[idx].n_audits_pass >= mids[idx].n_audits_fail
-                && mids[idx].n_audits_pass >= 1;
+            let verdict_pass = pass_n >= fail_n && pass_n >= 1;
+            mids[idx].masked_ok = mids[idx].agg_hash.is_some() && verdict_pass;
+            // Репутация аудиторов: совпадение с кворумом — плюс, расхождение —
+            // минус. Только по полной панели: иначе частичный сбор наказал бы
+            // аудитора за потерянный кадр. Свой вердикт себе не начисляем.
+            if verdicts.len() >= panel {
+                for (&auditor, &verdict) in &verdicts {
+                    if auditor == mine[idx].id {
+                        continue;
+                    }
+                    mine[idx].rep_mut(auditor).audit(era, verdict == verdict_pass);
+                }
+            }
+            // Репутация агрегатора: аудиторский кворум — локальное
+            // свидетельство. Отсутствие AggCommit — пропуск роли.
+            let agg = crate::roles::aggregator_for(all_ids, era);
+            if agg != mine[idx].id && panel > 0 {
+                if mids[idx].agg_hash.is_none() {
+                    mine[idx].rep_mut(agg).aggregator_missing(era);
+                } else if verdicts.len() >= panel {
+                    if verdict_pass {
+                        mine[idx].rep_mut(agg).aggregator_honest(era);
+                    } else {
+                        mine[idx].rep_mut(agg).aggregator_failed(era);
+                    }
+                }
+            }
             Vec::new()
         };
         let eval = honesty_batch(cfg.eval_size, 77_777 + era as u64);
@@ -1367,6 +1506,7 @@ pub fn era_report(
             was_reveal,
             contributors: mids[idx].contributors,
             dropped: mids[idx].dropped.clone(),
+            pot_bad: mids[idx].pot_bad.clone(),
             checkpoint_id: announcements_valid.first().copied(),
             accuracy_before: acc_before,
             accuracy_after: acc_after,
@@ -1380,6 +1520,12 @@ pub fn era_report(
             role: mids[idx].role,
             audits_pass: mids[idx].n_audits_pass,
             audits_fail: mids[idx].n_audits_fail,
+            trusted_peers: mine[idx]
+                .reps
+                .values()
+                .filter(|r| r.score >= crate::reputation::TRUSTED_SCORE)
+                .count(),
+            penalized_peers: mine[idx].reps.values().filter(|r| r.score < 0).count(),
         });
     }
     reports
@@ -1742,6 +1888,7 @@ mod tests {
                 &cfg,
                 Some((&truths, agg)),
             );
+            let rep_before = nodes[1].rep_of(byz_id).score; // честный наблюдатель
             let reports = era_tally(&mut nodes, &all_ids, &mut mesh, era, &cfg, mids);
             assert_eq!(reports.len(), 10);
             // ротация visible в каждом отчёте
@@ -1767,6 +1914,11 @@ mod tests {
             if agg == byz_id {
                 // byz-агрегатор публикует кривую сумму: КВОРУМ отвергает
                 byz_caught += 1;
+                // ...и локальная репутация честного наблюдателя это фиксирует
+                assert!(
+                    nodes[1].rep_of(byz_id).score < rep_before,
+                    "эра {era}: byz-агрегатор не потерял репутацию"
+                );
                 for r in &reports {
                     assert!(
                         r.audits_fail > r.audits_pass && !r.masked_sum_ok,
@@ -1801,6 +1953,178 @@ mod tests {
         let last = reveals[reveals.len() - 1];
         assert!(last.checkpoint_id.is_some(), "финал принял чек-пойнт");
         assert!(last.accuracy_after >= 0.5, "аккуратность после отбраковки: {}", last.accuracy_after);
+    }
+
+    /// P1 PoT-lite: ложный `steps` не идёт в скрининг; три доказанных
+    /// нарушения локально закрывают ключу reveal-вклад, даже если новый
+    /// кадр формально валиден. Честный `steps == 0` — не нарушение.
+    #[test]
+    fn pot_lite_rejects_fake_work_and_bans_repeat_offender() {
+        let cfg = SimConfig {
+            byzantine_pct: 0.0,
+            reveal_every: 1,
+            train_steps: 3,
+            eval_size: 16,
+            wm_seed: 0,
+            ..Default::default()
+        };
+        let mut nodes: Vec<Node> = (0..4).map(|i| Node::new(i, 7, false)).collect();
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let bad_id = nodes[3].id;
+        let mut mesh = crate::transport::MeshTransport::with_ids(&ids);
+
+        for era in 0..3u32 {
+            let _ = era_publish(&mut nodes[..3], &ids, &mut mesh, era, &cfg, 2026);
+            // 0-дельта + заявленные шаги: работа «на бумаге», без обучения
+            let frame = sign_frame(
+                &nodes[3],
+                MsgType::RobustInput,
+                Payload::RobustInput {
+                    era_id: era_hash32(era),
+                    delta: vec![0.0; LoRAAdapter::num_params()],
+                    norm: 1.0,
+                    steps: cfg.train_steps + 1,
+                },
+            );
+            mesh.send(CH_SHARES, bad_id, None, &frame);
+            let mids = era_collect_and_vote(&mut nodes, &ids, &mut mesh, era, &cfg, None);
+            for m in &mids {
+                assert_eq!(m.contributors, 3, "era {era}: ложный вклад не считается");
+                assert_eq!(m.pot_bad, vec![bad_id], "era {era}: PoT-нарушитель назван");
+                assert!(m.dropped.contains(&bad_id));
+            }
+            for n in &nodes {
+                assert_eq!(n.rep_of(bad_id).pot_faults, era + 1);
+                assert!(n.rep_of(bad_id).score < 0);
+            }
+        }
+
+        // 3 нарушения → локальный бан: формально валидный кадр не принимается
+        let era = 3u32;
+        let _ = era_publish(&mut nodes[..3], &ids, &mut mesh, era, &cfg, 2026);
+        let delta = vec![0.25f32; LoRAAdapter::num_params()];
+        let frame = sign_frame(
+            &nodes[3],
+            MsgType::RobustInput,
+            Payload::RobustInput {
+                era_id: era_hash32(era),
+                delta: delta.clone(),
+                norm: norm2(&delta),
+                steps: cfg.train_steps,
+            },
+        );
+        mesh.send(CH_SHARES, bad_id, None, &frame);
+        let mids = era_collect_and_vote(&mut nodes, &ids, &mut mesh, era, &cfg, None);
+        for m in &mids {
+            assert_eq!(m.contributors, 3, "забаненный ключ не вернулся в вклад");
+            assert_eq!(m.pot_bad, vec![bad_id]);
+        }
+        assert_eq!(nodes[0].rep_of(bad_id).pot_faults, 3, "бан не копит штрафы");
+    }
+
+    /// Новичок без материала (`steps == 0`, нулевая дельта) — честный:
+    /// PoT проходит, score не падает, work-кредита и веса сверх 1 нет.
+    #[test]
+    fn newcomer_with_zero_work_is_valid_but_gets_no_credit() {
+        let cfg = SimConfig {
+            byzantine_pct: 0.0,
+            reveal_every: 1,
+            train_steps: 3,
+            eval_size: 16,
+            wm_seed: 0,
+            ..Default::default()
+        };
+        let mut nodes: Vec<Node> = (0..4).map(|i| Node::new(i, 7, false)).collect();
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let new_id = nodes[3].id;
+        let mut mesh = crate::transport::MeshTransport::with_ids(&ids);
+
+        let era = 0u32;
+        let _ = era_publish(&mut nodes[..3], &ids, &mut mesh, era, &cfg, 2026);
+        let frame = sign_frame(
+            &nodes[3],
+            MsgType::RobustInput,
+            Payload::RobustInput {
+                era_id: era_hash32(era),
+                delta: vec![0.0; LoRAAdapter::num_params()],
+                norm: 0.0,
+                steps: 0,
+            },
+        );
+        mesh.send(CH_SHARES, new_id, None, &frame);
+        let mids = era_collect_and_vote(&mut nodes, &ids, &mut mesh, era, &cfg, None);
+        for m in &mids {
+            assert!(m.pot_bad.is_empty(), "честный 0-шаговый — не нарушитель");
+            assert!(m.dropped.contains(&new_id), "нулевой вклад не входит в среднее");
+            assert_eq!(m.contributors, 3);
+        }
+        for n in &nodes {
+            let r = n.rep_of(new_id);
+            assert_eq!(r.score, 0, "новичок не наказан и не награждён");
+            assert_eq!(r.work_eras, 0);
+            assert_eq!(r.pot_faults, 0);
+            assert_eq!(r.vote_weight(), 1);
+        }
+    }
+
+    /// Репутация растёт у проверенного работника и падает у отравителя:
+    /// reveal-эры дают PoT+скрининг+голос, masked-эры — аудит/агрегатор.
+    #[test]
+    fn reputation_tracks_verified_work_and_byz_penalty() {
+        let cfg = SimConfig {
+            byzantine_pct: 0.1,
+            reveal_every: 2,
+            train_steps: 20,
+            eval_size: 32,
+            wm_seed: 0,
+            ..Default::default()
+        };
+        let (reps, nodes) = simulate(10, 8, cfg, 2026);
+        assert!(reps.iter().any(|r| r.was_reveal));
+        let observer = &nodes[8]; // честный наблюдатель
+        let honest = nodes[9].id;
+        let byz = nodes[0].id;
+        let h = observer.rep_of(honest);
+        let b = observer.rep_of(byz);
+        println!("rep honest {h:?} byz {b:?}");
+        assert!(h.work_eras >= 3, "PoT-работа учтена: {h:?}");
+        assert!(h.score > b.score, "честный выше отравителя: {h:?} vs {b:?}");
+        assert!(b.score < 0, "отравитель в минусе: {b:?}");
+        assert!(h.vote_weight() >= 2, "проверенный голос весомее: {h:?}");
+        assert_eq!(b.vote_weight(), 1, "голос отравителя не обнулён, но и не весом");
+    }
+
+    /// Локальные карты репутации честных наблюдателей сходятся: они видят
+    /// один и тот же набор подписанных кадров (свои записи не сравниваем —
+    /// self-события намеренно не начисляются).
+    #[test]
+    fn reputation_converges_between_honest_observers() {
+        let cfg = SimConfig {
+            byzantine_pct: 0.0,
+            reveal_every: 2,
+            train_steps: 12,
+            eval_size: 24,
+            wm_seed: 0,
+            ..Default::default()
+        };
+        let (_reps, nodes) = simulate(5, 6, cfg, 11);
+        for i in 0..nodes.len() {
+            for j in 0..nodes.len() {
+                if i == j {
+                    continue;
+                }
+                for k in 0..nodes.len() {
+                    if k == i || k == j {
+                        continue; // self-события не начисляются себе
+                    }
+                    assert_eq!(
+                        nodes[i].rep_of(nodes[k].id),
+                        nodes[j].rep_of(nodes[k].id),
+                        "наблюдатели {i}/{j} разошлись о {k}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

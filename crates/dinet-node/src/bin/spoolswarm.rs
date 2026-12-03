@@ -43,9 +43,21 @@ fn fmt_rep(pid: usize, node: NodeId, r: &EraReport) -> String {
     } else {
         format!(" drops{:?}", r.dropped)
     };
+    let pot = if r.pot_bad.is_empty() {
+        String::new()
+    } else {
+        format!(" pot{:?}", r.pot_bad)
+    };
     format!(
-        "proc{pid} node{node:>2} era{:<2} {kind:<6} contrib{:>2} acc {:.3} ckpt{}{}",
-        r.era, r.contributors, r.accuracy_after, ck, drops
+        "proc{pid} node{node:>2} era{:<2} {kind:<6} contrib{:>2} acc {:.3} ckpt{}{}{} trust+{}-{}",
+        r.era,
+        r.contributors,
+        r.accuracy_after,
+        ck,
+        drops,
+        pot,
+        r.trusted_peers,
+        r.penalized_peers
     )
 }
 

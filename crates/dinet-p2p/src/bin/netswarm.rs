@@ -36,7 +36,7 @@ fn main() -> Result<(), String> {
             .map(|a| format!("{a}"))
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "era {:>2} {:<6} contrib{:>2} acc {:.3}→{:.3} agg{:>2} роль {} аудит +{} -{}",
+            "era {:>2} {:<6} contrib{:>2} acc {:.3}→{:.3} agg{:>2} роль {} аудит +{} -{} pot{} доверие +{} -{}",
             r.era,
             kind,
             r.contributors,
@@ -45,7 +45,10 @@ fn main() -> Result<(), String> {
             agg,
             role,
             r.audits_pass,
-            r.audits_fail
+            r.audits_fail,
+            r.pot_bad.len(),
+            r.trusted_peers,
+            r.penalized_peers
         );
     }
     println!();

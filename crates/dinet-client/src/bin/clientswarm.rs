@@ -44,8 +44,16 @@ fn fmt_rep(pid: usize, id: NodeId, dialogs: usize, r: &EraReport) -> String {
     let kind = if r.was_reveal { "REVEAL" } else { "masked" };
     let ck = if r.checkpoint_id.is_some() { "Y" } else { "-" };
     format!(
-        "proc{pid} кл{id:>2} era{:<2} {kind:<6} contrib{:>2} acc {:.3}→{:.3} диалог{} чк{}",
-        r.era, r.contributors, r.accuracy_before, r.accuracy_after, dialogs, ck
+        "proc{pid} кл{id:>2} era{:<2} {kind:<6} contrib{:>2} acc {:.3}→{:.3} диалог{} чк{} pot{} trust+{}-{}",
+        r.era,
+        r.contributors,
+        r.accuracy_before,
+        r.accuracy_after,
+        dialogs,
+        ck,
+        r.pot_bad.len(),
+        r.trusted_peers,
+        r.penalized_peers
     )
 }
 

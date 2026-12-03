@@ -1341,14 +1341,17 @@ pub mod swarm_net {
             if log {
                 let kind = if rep.was_reveal { "REVEAL" } else { "masked" };
                 println!(
-                    "узел {id}: эра {era_n} {kind} состав {:?} contrib {} acc {:.3}→{:.3} роль {:?} аудит +{} -{}",
+                    "узел {id}: эра {era_n} {kind} состав {:?} contrib {} acc {:.3}→{:.3} роль {:?} аудит +{} -{} pot{} доверие +{} -{}",
                     roster,
                     rep.contributors,
                     rep.accuracy_before,
                     rep.accuracy_after,
                     rep.role,
                     rep.audits_pass,
-                    rep.audits_fail
+                    rep.audits_fail,
+                    rep.pot_bad.len(),
+                    rep.trusted_peers,
+                    rep.penalized_peers
                 );
             }
             settled(1200); // окно между эрами — сюда входит новичок
