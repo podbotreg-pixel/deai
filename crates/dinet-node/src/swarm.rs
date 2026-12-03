@@ -1097,7 +1097,11 @@ pub fn era_collect_and_vote(
             let mut pot_bad: Vec<NodeId> = Vec::new();
             let mut worked: BTreeSet<NodeId> = BTreeSet::new();
             for r in &reveals {
-                if mine[idx].rep_of(r.node).pot_faults >= POT_BAN_FAULTS {
+                // Своя репутация не начисляется: карта — per-PEER, а не
+                // самооценка. Иначе объём собственной работы (который PoT
+                // не доказывает) повышал бы вес СВОЕГО голоса в кворуме.
+                let is_self = r.node == mine[idx].id;
+                if !is_self && mine[idx].rep_of(r.node).pot_faults >= POT_BAN_FAULTS {
                     // ключ уже доказанно лгал о работе — вклад не принимаем
                     pot_bad.push(r.node);
                     continue;
@@ -1105,16 +1109,20 @@ pub fn era_collect_and_vote(
                 match check_pot(r.steps, r.norm, &r.delta, cfg.train_steps) {
                     Ok(()) => {
                         let did_work = r.steps > 0;
-                        mine[idx].rep_mut(r.node).pot_valid(era, did_work);
-                        if did_work {
-                            worked.insert(r.node);
+                        if !is_self {
+                            mine[idx].rep_mut(r.node).pot_valid(era, did_work);
+                            if did_work {
+                                worked.insert(r.node);
+                            }
                         }
                         valid.push(r.clone());
                     }
                     Err(_) => {
                         // причина (`PotError::reason`) доступна диагностике;
                         // на провод она не уходит — важен сам факт нарушения
-                        mine[idx].rep_mut(r.node).pot_invalid(era);
+                        if !is_self {
+                            mine[idx].rep_mut(r.node).pot_invalid(era);
+                        }
                         pot_bad.push(r.node);
                     }
                 }
@@ -1994,6 +2002,10 @@ mod tests {
                 assert!(m.dropped.contains(&bad_id));
             }
             for n in &nodes {
+                if n.id == bad_id {
+                    assert!(!n.reps.contains_key(&bad_id), "себе репутацию не начисляем");
+                    continue;
+                }
                 assert_eq!(n.rep_of(bad_id).pot_faults, era + 1);
                 assert!(n.rep_of(bad_id).score < 0);
             }
@@ -2015,11 +2027,51 @@ mod tests {
         );
         mesh.send(CH_SHARES, bad_id, None, &frame);
         let mids = era_collect_and_vote(&mut nodes, &ids, &mut mesh, era, &cfg, None);
-        for m in &mids {
+        // Честные наблюдатели банят ключ; сам себя он не банит (карта — per-peer).
+        for m in &mids[..3] {
             assert_eq!(m.contributors, 3, "забаненный ключ не вернулся в вклад");
             assert_eq!(m.pot_bad, vec![bad_id]);
         }
+        assert!(
+            !mids[3].pot_bad.contains(&bad_id),
+            "self-бан не применяется: ключ не судит себя по своей же карте"
+        );
         assert_eq!(nodes[0].rep_of(bad_id).pot_faults, 3, "бан не копит штрафы");
+        assert!(
+            !nodes[3].reps.contains_key(&bad_id),
+            "сам себе ключ репутацию не начисляет"
+        );
+    }
+
+    /// Карта репутации — строго per-peer: собственный PoT-вклад не попадает
+    /// в неё, не повышает вес СВОЕГО голоса и не раздувает trusted/penalized.
+    #[test]
+    fn own_work_does_not_inflate_own_vote_weight() {
+        let cfg = SimConfig {
+            byzantine_pct: 0.0,
+            reveal_every: 1,
+            train_steps: 4,
+            eval_size: 16,
+            wm_seed: 0,
+            ..Default::default()
+        };
+        let (reports, nodes) = simulate(5, 6, cfg, 2026);
+        for n in &nodes {
+            assert!(!n.reps.contains_key(&n.id), "self в карте репутации: {}", n.id);
+            assert_eq!(n.vote_weight(n.id), 1, "свой голос всегда нейтрален");
+        }
+        for r in &reports {
+            assert!(
+                r.trusted_peers < nodes.len(),
+                "доверенных не больше числа пиров: {}",
+                r.trusted_peers
+            );
+            assert!(
+                r.penalized_peers < nodes.len(),
+                "наказанных не больше числа пиров: {}",
+                r.penalized_peers
+            );
+        }
     }
 
     /// Новичок без материала (`steps == 0`, нулевая дельта) — честный:
