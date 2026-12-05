@@ -18,12 +18,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -61,6 +63,8 @@ class MainActivity : ComponentActivity() {
     val peerInput = mutableStateOf("")
     val peers = mutableStateOf<List<String>>(emptyList())
     val netStatus = mutableStateOf("")
+    /** Явное согласие на сетевой вклад (по умолчанию false). */
+    val netConsent = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -73,8 +77,19 @@ class MainActivity : ComponentActivity() {
             } catch (e: Throwable) {
                 false
             }
+            // согласие читаем ДО UI: от него зависит, ставить ли периодику
+            val consent = if (ok) {
+                try {
+                    Core.netConsent()
+                } catch (e: Throwable) {
+                    false
+                }
+            } else {
+                false
+            }
             runOnUiThread {
                 opened = ok
+                netConsent.value = consent
                 msgs.value = listOf(
                     if (ok) {
                         Msg(
@@ -89,10 +104,15 @@ class MainActivity : ComponentActivity() {
                 )
                 // M3 шаги 2+3: периодический вклад (WorkManager, 6 ч; гейты
                 // батарея≥70% / Wi-Fi unmetered / термал<44°C — внутри воркеров):
-                // локальный по новому материалу + сетевой (dial роя, если адреса есть)
+                // локальный по новому материалу + сетевой ТОЛЬКО при согласии
+                // (по умолчанию выключено; отзыв снимает периодику)
                 if (ok) {
                     TickWorker.schedulePeriodic(this)
-                    NetWorker.schedulePeriodic(this)
+                    if (consent) {
+                        NetWorker.schedulePeriodic(this)
+                    } else {
+                        NetWorker.cancel(this)
+                    }
                 }
                 refreshStats()
                 handleUri(intent?.data)
@@ -142,9 +162,23 @@ class MainActivity : ComponentActivity() {
             "net" -> {
                 // «сетевой вклад сейчас»: dial роя, серия эр до чек-пойнта
                 if (opened) {
-                    NetWorker.scheduleOnce(this)
-                    push(Msg("система", "сетевой вклад запрошен; лог — logcat (dinet-net)"))
+                    if (!netConsent.value) {
+                        push(Msg("система", "сетевой вклад выключен: нет согласия (экран «Сеть»)"))
+                    } else {
+                        NetWorker.scheduleOnce(this)
+                        push(Msg("система", "сетевой вклад запрошен; лог — logcat (dinet-net)"))
+                    }
                 }
+                return
+            }
+            "consent" -> {
+                // debug-скрипт согласия: dinet://cmd/consent?net=on|off
+                val v = uri.getQueryParameter("net").orEmpty()
+                if (v != "on" && v != "off") {
+                    push(Msg("система", "формат: dinet://cmd/consent?net=on|off"))
+                    return
+                }
+                setNetConsent(v == "on")
                 return
             }
             "peer" -> {
@@ -232,7 +266,10 @@ class MainActivity : ComponentActivity() {
     fun openTab(which: Int) {
         tab.value = which
         if (which == 1) loadSwarm()
-        if (which == 2) loadPeers()
+        if (which == 2) {
+            loadPeers()
+            loadConsent()
+        }
     }
 
     /// Статистика роя из рой-KV + статус гейтов вклада (Kotlin) — фон.
@@ -260,6 +297,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /// Прочитать согласие из ядра (источник истины — рой-KV).
+    fun loadConsent() {
+        bg {
+            val on = try {
+                Core.netConsent()
+            } catch (e: Throwable) {
+                false
+            }
+            runOnUiThread { netConsent.value = on }
+        }
+    }
+
+    /// Явное включение/отзыв согласия на сетевой вклад.
+    /// Пишем durable-флаг в ядро, затем ставим/снимаем периодику.
+    fun setNetConsent(on: Boolean) {
+        bg {
+            val ok = try {
+                Core.setNetConsent(on)
+            } catch (e: Throwable) {
+                false
+            }
+            runOnUiThread {
+                if (!ok) {
+                    netStatus.value = "согласие НЕ сохранено (ядро не открыто?)"
+                    return@runOnUiThread
+                }
+                netConsent.value = on
+                if (on) {
+                    // Периодика WorkManager при первой постановке обычно
+                    // стартует сразу; отдельный scheduleOnce дал бы ДВЕ
+                    // сессии подряд (поймано живой проверкой). Ручной
+                    // запуск — кнопка «Сетевой вклад».
+                    NetWorker.schedulePeriodic(this)
+                    netStatus.value =
+                        "согласие включено: наружу — только обученная дельта, " +
+                            "не переписка; Wi-Fi, батарея ≥70%, раз в 6 ч или по кнопке"
+                } else {
+                    NetWorker.cancel(this)
+                    netStatus.value = "согласие выключено: телефон не участвует в сети роя"
+                }
+                loadSwarm()
+            }
+        }
+    }
+
     /// Добавить адрес ip:порт без deep-link (кнопка на экране «Сеть»).
     fun addPeer() {
         val addr = peerInput.value.trim()
@@ -279,7 +361,13 @@ class MainActivity : ComponentActivity() {
     }
 
     /// Сетевой вклад вручную (тот же воркер, что и deep-link net).
+    /// Без согласия не ставим работу — сначала тумблер на этом экране.
     fun netNow() {
+        if (!netConsent.value) {
+            netStatus.value = "сетевой вклад выключен: сначала включите согласие"
+            push(Msg("система", "сетевой вклад выключен: нет согласия пользователя"))
+            return
+        }
         push(Msg("система", "сетевой вклад запрошен; лог — logcat (dinet-net)"))
         NetWorker.scheduleOnce(this)
     }
@@ -323,6 +411,7 @@ fun DinetApp(activity: MainActivity) {
     var peerInput by activity.peerInput
     val peers by activity.peers
     val netStatus by activity.netStatus
+    val netConsent by activity.netConsent
     val list = rememberLazyListState()
     // лента чата всегда показывает ПОСЛЕДНИЙ ход (иначе после десятков
     // сообщений экран застывает на первом и ответ не виден)
@@ -380,6 +469,31 @@ fun DinetApp(activity: MainActivity) {
                 }
             } else {
                 Text("Сеть: пиры и ручной вклад", fontSize = 15.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(
+                        checked = netConsent,
+                        onCheckedChange = { activity.setNetConsent(it) },
+                    )
+                    Column(Modifier.padding(start = 8.dp)) {
+                        Text(
+                            "Согласие на сетевой вклад",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            if (netConsent) {
+                                "включено: наружу — только обученная дельта, не переписка"
+                            } else {
+                                "выключено: сеть роя не используется"
+                            },
+                            fontSize = 11.sp,
+                        )
+                    }
+                }
+                Text(
+                    "Чат и локальные эры работают всегда; сеть — только по согласию.",
+                    fontSize = 11.sp,
+                )
                 Text(netStatus, fontSize = 12.sp)
                 OutlinedTextField(
                     value = peerInput,
@@ -398,7 +512,10 @@ fun DinetApp(activity: MainActivity) {
                     items(peers) { addr -> Text("• $addr", fontSize = 14.sp) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { activity.netNow() }) { Text("Сетевой вклад") }
+                    Button(
+                        onClick = { activity.netNow() },
+                        enabled = netConsent,
+                    ) { Text("Сетевой вклад") }
                     Button(onClick = { activity.bgNow() }) { Text("Фоновый вклад") }
                 }
             }

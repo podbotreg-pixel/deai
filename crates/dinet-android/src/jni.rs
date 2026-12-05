@@ -27,7 +27,8 @@
 //! ## Экспорты (`Java_dev_dinet_app_Core_*`)
 //! `open(dir): Bool` · `turn(prompt): String` ·
 //! `teach(prompt, answer): String` · `stats(): String` ·
-//! `tick(): String` · `peer(addr): Bool` · `net(): String` ·
+//! `tick(): String` · `peer(addr): Bool` · `peers(): String` ·
+//! `net(): String` · `netConsent(): Bool` · `setNetConsent(on): Bool` ·
 //! `probe(): String` (волна состава без эр) · `swarmStats(): String`
 //! (экран «Рой»).
 //! Паника внутри любого экспорта ловится: Java получает `false`/пустую
@@ -294,6 +295,36 @@ pub extern "C" fn Java_dev_dinet_app_Core_peers(env: Env, _class: *mut c_void) -
         core(|c| Ok(c.peers().join("\n")), "peers")
     });
     unsafe { write_string(env, &list) }
+}
+
+/// Согласие на сетевой вклад (по умолчанию false) — экран «Сеть».
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_netConsent(
+    env: Env,
+    _class: *mut c_void,
+) -> u8 {
+    safe(env, "netConsent", false, || {
+        ensure_open()?;
+        core(|c| Ok(c.net_consent()), "netConsent")
+    }) as u8
+}
+
+/// Включить/выключить сетевой вклад; false — не сохранилось.
+/// Флаг durable: его читает и фоновый воркер в свежем процессе.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_setNetConsent(
+    env: Env,
+    _class: *mut c_void,
+    jon: u8,
+) -> u8 {
+    let on = jon != 0;
+    safe(env, "setNetConsent", false, || {
+        ensure_open()?;
+        core(
+            |c| c.set_net_consent(on).map_err(|e| e.to_string()).map(|_| true),
+            "setNetConsent",
+        )
+    }) as u8
 }
 
 /// Сетевой вклад (WorkManager, шаг 3): dial роя («рой:peers»), волна

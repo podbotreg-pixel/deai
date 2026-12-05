@@ -142,9 +142,39 @@ pub extern "C" fn dinet_bg() -> *mut c_char {
 }
 
 /// Сетевой вклад: до `max_eras` эр поверх роя до чек-пойнта.
+/// Без согласия (`dinet_set_net_consent(1)`) ядро вернёт ошибку, не выходя
+/// в сеть: тумблер — инвариант `PhoneCore`, а не только UI.
 #[no_mangle]
 pub extern "C" fn dinet_net(max_eras: u32) -> *mut c_char {
     with_core(|c| c.net_tick(max_eras.max(1)))
+}
+
+/// Согласие на сетевой вклад: 1 — включено, 0 — выключено (по умолчанию).
+#[no_mangle]
+pub extern "C" fn dinet_net_consent() -> i32 {
+    let on = catch_unwind(AssertUnwindSafe(|| {
+        CORE.lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.net_consent()))
+            .unwrap_or(false)
+    }))
+    .unwrap_or(false);
+    on as i32
+}
+
+/// Включить/выключить сетевой вклад: 1 — сохранено, 0 — ошибка.
+/// Флаг durable и читается фоновым воркером в свежем процессе.
+#[no_mangle]
+pub extern "C" fn dinet_set_net_consent(on: i32) -> i32 {
+    let ok = catch_unwind(AssertUnwindSafe(|| match CORE.lock() {
+        Ok(mut g) => match g.as_mut() {
+            Some(c) => c.set_net_consent(on != 0).is_ok(),
+            None => false,
+        },
+        Err(_) => false,
+    }))
+    .unwrap_or(false);
+    ok as i32
 }
 
 /// camoMark-знак происхождения: 1 — подтверждён.
@@ -207,7 +237,23 @@ mod tests {
         unsafe { dinet_free(turn) };
         let swarm = dinet_swarm_stats();
         assert!(!swarm.is_null());
+        let sw = unsafe { CStr::from_ptr(swarm).to_string_lossy().into_owned() };
+        assert!(
+            sw.contains("согласие на сетевой вклад: выключено"),
+            "consent off by default: {sw}"
+        );
         unsafe { dinet_free(swarm) };
+        // сеть без согласия — честная ошибка ядра (мост не поднимается)
+        let net = dinet_net(1);
+        assert!(!net.is_null());
+        let ns = unsafe { CStr::from_ptr(net).to_string_lossy().into_owned() };
+        assert!(ns.contains("нет согласия"), "net без согласия: {ns}");
+        unsafe { dinet_free(net) };
+        assert_eq!(dinet_net_consent(), 0);
+        assert_eq!(dinet_set_net_consent(1), 1);
+        assert_eq!(dinet_net_consent(), 1);
+        assert_eq!(dinet_set_net_consent(0), 1);
+        assert_eq!(dinet_net_consent(), 0);
         let peers = dinet_peers();
         assert!(!peers.is_null());
         unsafe { dinet_free(peers) };

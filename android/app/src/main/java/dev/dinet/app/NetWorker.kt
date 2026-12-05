@@ -24,6 +24,10 @@ import java.time.Duration
  *   любой момент и выходит после чек-пойнта (сессия ≤ ~40с).
  * - Роя нет/адреса не отвечают → честный отказ в логе; локальный
  *   материал тем временем тянет [TickWorker].
+ * - СЕТЕВОЙ вклад — только по ЯВНОМУ согласию (экран «Сеть», по
+ *   умолчанию выключено): флаг «рой:consent_net» durable, его проверяет
+ *   и воркер, и само ядро (`PhoneCore::net_tick`). Отзыв согласия снимает
+ *   периодику; уже идущая сессия ≤ ~40с может доиграть.
  * - Воркер ходит в том же процессе приложения: append-only KV и
  *   реестр сетевого вклада пишутся из одного места.
  */
@@ -44,6 +48,17 @@ class NetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, p
             log("ядро не открылось в фоне")
             return Result.retry()
         }
+        // Defense in depth: ядро тоже откажет без согласия, но воркеру
+        // незачем поднимать мост и шуметь в логе «ошибкой».
+        val consent = try {
+            Core.netConsent()
+        } catch (e: Throwable) {
+            false
+        }
+        if (!consent) {
+            log("сетевой вклад выключен: нет согласия пользователя")
+            return Result.success()
+        }
         val note = try {
             Core.net()
         } catch (e: Throwable) {
@@ -62,7 +77,8 @@ class NetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, p
         const val PERIODIC = "dinet-net-periodic"
         const val ONCE = "dinet-net-once"
 
-        /// Периодический сетевой вклад (6 часов, KEEP).
+        /// Периодический сетевой вклад (6 часов, KEEP). Ставится только
+        /// при включённом согласии; ядро всё равно перепроверит флаг.
         fun schedulePeriodic(context: Context) {
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 PERIODIC,
@@ -71,6 +87,14 @@ class NetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, p
                     .setConstraints(TickWorker.gates())
                     .build(),
             )
+        }
+
+        /// Отзыв согласия: снять периодику и ещё не начатую разовую работу.
+        /// Уже запущенный воркер WorkManager остановит best-effort; ядро
+        /// завершит текущую сессию (≤ ~40с) и следующих не начнёт.
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(PERIODIC)
+            WorkManager.getInstance(context).cancelUniqueWork(ONCE)
         }
 
         /// «Сетевой вклад сейчас» (deep-link dinet://cmd/net).

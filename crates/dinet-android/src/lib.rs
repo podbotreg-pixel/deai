@@ -64,6 +64,11 @@ const P_LAST_SEEN: &str = "рой:last_seen";
 /// KV-ключ: локальное состояние узла (`dinet-node-state v1`: репутация
 /// пиров + DP-счётчик). Переживает рестарт, на провод не уходит.
 const P_NODE_STATE: &str = "рой:node_state";
+/// KV-ключ: ЯВНОЕ согласие пользователя на СЕТЕВОЙ вклад (`b"1"`/`b"0"`).
+/// По умолчанию выключено: телефон не выходит в сеть роя, пока человек не
+/// включил переключатель на экране «Сеть». Локальные эры и чат от флага
+/// не зависят — они работают всегда.
+const P_CONSENT_NET: &str = "рой:consent_net";
 
 /// f32-массив → little-endian байты (формат KV `рой:adapter`/`рой:proxy`).
 fn kv_f32(v: &[f32]) -> Vec<u8> {
@@ -327,6 +332,22 @@ impl PhoneCore {
         Ok(())
     }
 
+    /// Согласие на сетевой вклад. По умолчанию **выключено**: без явного
+    /// решения пользователя `net_tick` не поднимает мост и не отправляет
+    /// даже Hello. Флаг живёт в рой-KV, поэтому его видит и фоновый
+    /// воркер в свежем процессе (рестарт не «включает» сеть сам).
+    pub fn net_consent(&self) -> bool {
+        self.kv.get(P_CONSENT_NET).map(|b| b == b"1").unwrap_or(false)
+    }
+
+    /// Включить/выключить сетевой вклад. Запись durable (KV tmp+rename):
+    /// решение переживает рестарт. Отзыв останавливает СЛЕДУЮЩИЕ сессии;
+    /// уже идущая сессия (≤ ~40 с) может доиграть — отменить сетевой
+    /// обмен посреди эры безопаснее на уровне воркера, а не ядра.
+    pub fn set_net_consent(&mut self, on: bool) -> io::Result<()> {
+        self.kv.put(P_CONSENT_NET, if on { b"1" } else { b"0" })
+    }
+
     /// Чек-пойнт → KV (адаптер + счётчики, переживают рестарт) и сразу в
     /// жизнь чата: реплика пересобирается из нового адаптера.
     fn apply_checkpoint(&mut self) {
@@ -434,8 +455,13 @@ impl PhoneCore {
         };
         let steps = SimConfig::default().train_steps;
         let wm = if self.watermark_ok() { "подтверждён" } else { "нет (ждёт эру)" };
+        let consent = match self.kv.get(P_CONSENT_NET) {
+            Some(b) if b == b"1" => "включено",
+            Some(_) => "выключено (пользователем)",
+            None => "выключено (по умолчанию)",
+        };
         format!(
-            "рой: {addr_line}\nсостав: {roster_line}\n\
+            "рой: {addr_line}\nсогласие на сетевой вклад: {consent}\nсостав: {roster_line}\n\
              вклад: эр {}, чек-пойнтов {}; {net_done}; прокси ≈ {} шагов KD\n\
              водяной знак: {wm}",
             self.eras,
@@ -728,6 +754,7 @@ mod tests {
         let mut core = PhoneCore::open(&dir).unwrap();
         let s = core.swarm_stats();
         assert!(s.contains("адресов 0"), "{s}");
+        assert!(s.contains("согласие на сетевой вклад: выключено"), "{s}");
         assert!(s.contains("ещё не видели"), "{s}");
         assert!(s.contains("прокси ≈ 0 шагов KD"), "{s}");
         assert!(s.contains("последняя эра сети: нет"), "{s}");
@@ -793,6 +820,8 @@ mod tests {
     fn peers_kv_and_validation() {
         let dir = tmp("peers");
         let mut core = PhoneCore::open(&dir).unwrap();
+        // согласие включаем явно: проверяем именно гейт адресов, а не consent
+        core.set_net_consent(true).unwrap();
         assert!(core.net_tick(1).is_err(), "без адресов роя — честная ошибка");
         assert!(core.add_peer("127.0.0.1:notaport").is_err());
         assert!(core.add_peer("example.com:80").is_err(), "хостнеймы не парсим");
@@ -804,6 +833,49 @@ mod tests {
         drop(core);
         let core = PhoneCore::open(&dir).unwrap();
         assert_eq!(core.peers().len(), 2);
+    }
+
+    /// Согласие на сетевой вклад — off-by-default и переживает рестарт.
+    /// Без согласия `net_tick` обязан отказать ДО сети: мост не поднимается,
+    /// курсоры эр/чек-пойнтов не двигаются. Это инвариант ядра, поэтому его
+    /// нельзя обойти ни deep-link'ом, ни фоновым воркером.
+    #[test]
+    fn net_consent_off_by_default_and_survives_restart() {
+        let dir = tmp("consent");
+        let mut core = PhoneCore::open(&dir).unwrap();
+        assert!(!core.net_consent(), "по умолчанию сетевой вклад обязан быть выключен");
+        core.add_peer("127.0.0.1:1").unwrap(); // адрес есть — но согласия нет
+        let err = core.net_tick(1).unwrap_err();
+        assert!(err.contains("нет согласия"), "err: {err}");
+        assert_eq!(core.eras, 0, "без согласия сетевые эры не идут");
+        assert_eq!(core.cps, 0);
+        // ЛОКАЛЬНЫЙ вклад согласия не требует: 4 пары → локальная эра,
+        // хотя сеть по-прежнему выключена. Это граница продукта: польза
+        // на устройстве не зависит от сетевого тумблера.
+        for i in 0..4 {
+            let (p, a) = mic_pair(i);
+            core.teach(&p, &a).unwrap();
+        }
+        assert_eq!(core.eras, 1, "локальная эра обязана идти без согласия");
+        assert!(!core.net_consent());
+        assert!(core.swarm_stats().contains("выключено (по умолчанию)"));
+        // явное включение: durable, переживает рестарт
+        core.set_net_consent(true).unwrap();
+        assert!(core.net_consent());
+        assert!(core.swarm_stats().contains("согласие на сетевой вклад: включено"));
+        drop(core);
+        let mut core = PhoneCore::open(&dir).unwrap();
+        assert!(core.net_consent(), "согласие не пережило рестарт");
+        // отзыв тоже durable
+        core.set_net_consent(false).unwrap();
+        drop(core);
+        let core = PhoneCore::open(&dir).unwrap();
+        assert!(!core.net_consent(), "отзыв согласия не пережил рестарт");
+        assert!(
+            core.swarm_stats().contains("выключено (пользователем)"),
+            "явный отзыв не отличим от дефолта: {}",
+            core.swarm_stats()
+        );
     }
 
     /// Сетевой вклад против недостижимого роя: мост поднимается, dial
@@ -819,6 +891,7 @@ mod tests {
         let _net = dinet_testkit::lock_net();
         let dir = tmp("net-unreach");
         let mut core = PhoneCore::open(&dir).unwrap();
+        core.set_net_consent(true).unwrap();
         core.add_peer("127.0.0.1:1").unwrap(); // закрытый порт
         let err = core.net_tick(1).unwrap_err();
         assert!(err.contains("мало пиров"), "err: {err}");

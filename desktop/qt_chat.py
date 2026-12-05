@@ -18,6 +18,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -44,6 +45,9 @@ class Core:
         self.lib.dinet_add_peer.argtypes = [strp]
         self.lib.dinet_add_peer.restype = ctypes.c_int
         self.lib.dinet_net.argtypes = [ctypes.c_uint32]
+        self.lib.dinet_net_consent.restype = ctypes.c_int
+        self.lib.dinet_set_net_consent.argtypes = [ctypes.c_int]
+        self.lib.dinet_set_net_consent.restype = ctypes.c_int
         self.lib.dinet_abi_version.restype = ctypes.c_uint32
         self.lib.dinet_watermark_ok.restype = ctypes.c_int
         self.lib.dinet_free.argtypes = [ctypes.c_void_p]
@@ -92,17 +96,26 @@ class Core:
     def net(self, eras: int = 4) -> str:
         return self._s(self.lib.dinet_net, eras)
 
+    def net_consent(self) -> bool:
+        """Согласие на сетевой вклад (по умолчанию false)."""
+        return bool(self.lib.dinet_net_consent())
+
+    def set_net_consent(self, on: bool) -> bool:
+        """Durable-флаг в ядре; false — не сохранилось."""
+        return bool(self.lib.dinet_set_net_consent(1 if on else 0))
+
     def watermark_ok(self) -> bool:
         return bool(self.lib.dinet_watermark_ok())
 
     def snapshot(self):
-        """Один снимок для UI: stats, рой, знак, пиры (вызывать в фоне)."""
+        """Один снимок для UI: stats, рой, знак, пиры, согласие (в фоне)."""
         return (
             "ok",
             self.stats(),
             self.swarm_stats(),
             self.watermark_ok(),
             [p for p in self.peers().splitlines() if p.strip()],
+            self.net_consent(),
         )
 
     def abi(self) -> int:
@@ -204,6 +217,15 @@ class MainWindow(QMainWindow):
     def _net_tab(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
+        self.consent_check = QCheckBox("Разрешить сетевой вклад (по умолчанию выключено)")
+        self.consent_check.toggled.connect(self.set_consent)
+        v.addWidget(self.consent_check)
+        hint = QLabel(
+            "Наружу уходит только обученная дельта, не переписка. "
+            "Чат и локальные эры работают всегда — сеть только по согласию."
+        )
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         self.peer_input = QLineEdit()
         self.peer_input.setPlaceholderText("10.0.2.2:9300")
         add = QPushButton("Добавить пир")
@@ -214,11 +236,12 @@ class MainWindow(QMainWindow):
         v.addWidget(add)
         v.addWidget(self.peer_list)
         row = QHBoxLayout()
-        net = QPushButton("Сетевой вклад")
-        net.clicked.connect(lambda: self.background(lambda: self.core.net(4), "net"))
+        self.net_button = QPushButton("Сетевой вклад")
+        self.net_button.clicked.connect(self.net_click)
+        self.net_button.setEnabled(False)  # включит снимок при согласии
         bg = QPushButton("Фоновый вклад")
         bg.clicked.connect(lambda: self.background(self.core.bg, "bg"))
-        row.addWidget(net)
+        row.addWidget(self.net_button)
         row.addWidget(bg)
         v.addLayout(row)
         return w
@@ -273,6 +296,34 @@ class MainWindow(QMainWindow):
 
         self._start(lambda: self.core.add_peer(addr), done)
 
+    def net_click(self):
+        """Сетевой вклад — только при явном согласии (ядро тоже проверит)."""
+        if not self.consent_check.isChecked():
+            self.log("система: сетевой вклад выключен — сначала включите согласие")
+            return
+        self.background(lambda: self.core.net(4), "net")
+
+    def set_consent(self, on: bool):
+        """Тумблер согласия: durable-флаг в ядре + обновление кнопки."""
+
+        def done(ok):
+            if not ok:
+                # откатить UI, если ядро не сохранило
+                self.consent_check.blockSignals(True)
+                self.consent_check.setChecked(not on)
+                self.consent_check.blockSignals(False)
+                self.net_button.setEnabled(not on)
+                self.log("система: согласие НЕ сохранено (ядро не открыто?)")
+                return
+            self.net_button.setEnabled(on)
+            self.log(
+                "система: сетевой вклад "
+                + ("включён — наружу только обученная дельта" if on else "выключен")
+            )
+            self.refresh()
+
+        self._start(lambda: self.core.set_net_consent(on), done)
+
     def _start(self, fn, on_done):
         """Выполнить вызов ядра в QThread; on_done — в UI-потоке.
 
@@ -310,15 +361,19 @@ class MainWindow(QMainWindow):
 
     def _on_snapshot(self, snap):
         self._refreshing = False
-        if not (isinstance(snap, tuple) and len(snap) == 5 and snap[0] == "ok"):
+        if not (isinstance(snap, tuple) and len(snap) == 6 and snap[0] == "ok"):
             self.stats_label.setText(f"статистика недоступна: {snap}")
             return
-        _, stats, swarm, wm, peers = snap
+        _, stats, swarm, wm, peers, consent = snap
         self.stats_label.setText(stats)
         self.swarm_label.setText(swarm)
         self.wm_label.setText(
             "водяной знак: подтверждён" if wm else "водяной знак: нет (ждёт эру)"
         )
+        self.consent_check.blockSignals(True)
+        self.consent_check.setChecked(consent)
+        self.consent_check.blockSignals(False)
+        self.net_button.setEnabled(consent)
         self.peer_list.clear()
         self.peer_list.addItems(peers)
 

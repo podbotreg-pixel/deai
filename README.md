@@ -141,9 +141,15 @@ cd android && ./gradlew assembleDebug
                              # Кнопки «Учить» нет: пары — ходы чата и
                              # deep-link dinet://cmd/teach?p=…&a=… (каждые 4
                              # пары локальная эра роя, REVEAL → реплика)
-                             # + WorkManager-вклад: periodic 6 ч (Wi-Fi unmetered, батарея ≥70%,
-                             # термал <44°C — TickWorker локальный, NetWorker сетевой) и
-                             # «вклад сейчас» deep-links dinet://cmd/bg, dinet://cmd/net
+                             # + WorkManager-вклад: TickWorker (локальный,
+                             # periodic 6 ч; Wi-Fi unmetered, батарея ≥70%,
+                             # термал <44°C) работает всегда; NetWorker
+                             # (сетевой) — ТОЛЬКО после явного согласия на
+                             # экране «Сеть» (по умолчанию выключено; отзыв
+                             # снимает периодику и разовую работу).
+                             # «Вклад сейчас» — dinet://cmd/bg,
+                             # dinet://cmd/net (при согласии),
+                             # dinet://cmd/consent?net=on|off (debug)
 cargo run -p dinet-p2p --bin swarmkeeper -- 3 9300 /tmp/opencode/skeeper
                              # СМОТРИТЕЛЬ роя (вечные узлы, состав перечитывается перед
                              # каждой эрой); телефон входит в любой момент:
