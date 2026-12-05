@@ -190,6 +190,19 @@ impl ChatSession {
         Ok((answer, ctx))
     }
 
+    /// Импортировать ЛОКАЛЬНЫЙ документ в RAG-память: текст режется на
+    /// фрагменты ≤ `DOC_CHUNK_CHARS` по абзацам/строкам/словам, каждый
+    /// фрагмент — отдельный документ памяти. Возвращает id фрагментов.
+    /// Сырой текст никуда не уходит; поиск `/api/ask` и контекст хода
+    /// находят фрагменты как обычную память.
+    pub fn remember_document(&mut self, text: &str, ts: u64) -> std::io::Result<Vec<u64>> {
+        let mut ids = Vec::new();
+        for chunk in dinet_memory::rag::chunk_text(text, dinet_memory::rag::DOC_CHUNK_CHARS) {
+            ids.push(store_doc(&mut self.store, &chunk, ts)?);
+        }
+        Ok(ids)
+    }
+
     /// Обучающая пара ОТ УЧИТЕЛЯ: юзер сам даёт правильный ответ
     /// (speak→learn без хода модели). Возвращает индекс пары; пара и оба
     /// текста уходят в память (RAG-контекст учителя тоже находит).
@@ -317,6 +330,43 @@ mod tests {
             "RAG-контекст донёс факт: {:?}",
             spy.contexts[1]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_import_is_chunked_searchable_and_persists() {
+        let dir = tmpdir("doc");
+        let path = dir.join("session.dlog");
+        let mut s = ChatSession::open(&path).unwrap();
+        let filler = "Наполнитель про погоду и город Саратов без секретов.\n\n";
+        let doc = format!(
+            "{}Важный факт: кодовая фраза проекта — янтарный кит.{}",
+            filler.repeat(12),
+            filler.repeat(12)
+        );
+        let ids = s.remember_document(&doc, 42).unwrap();
+        assert!(ids.len() > 1, "документ должен нарезаться: {} фрагм.", ids.len());
+        assert_eq!(s.memory_count(), ids.len());
+        assert!(s.remember_document("   \n\t ", 43).unwrap().is_empty());
+
+        let top = s.ask_memory("янтарный кит", 1);
+        assert_eq!(top.len(), 1);
+        assert!(top[0].1.contains("янтарный кит"), "top1: {}", top[0].1);
+        assert!(top[0].2 > 0.0, "релевантность выше нуля: {}", top[0].2);
+
+        // RAG-контекст хода видит импортированный фрагмент
+        let mut spy = SpyModel::new();
+        s.turn(&mut spy, "что за кодовая фраза проекта?", 44).unwrap();
+        assert!(
+            spy.contexts[0].iter().any(|c| c.contains("янтарный кит")),
+            "RAG-контекст: {:?}",
+            spy.contexts[0]
+        );
+
+        let count = s.memory_count();
+        drop(s);
+        let s = ChatSession::open(&path).unwrap();
+        assert_eq!(s.memory_count(), count, "импорт пережил рестарт");
         let _ = fs::remove_dir_all(&dir);
     }
 

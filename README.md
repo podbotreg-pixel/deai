@@ -97,6 +97,8 @@ cargo run -p dinet-client --bin webchat -- ./dinet-web-mem --port 8080
                              # кнопка «Учить» = пара учителя → каждые 4 пары локальная эра роя
                              # → REVEAL-эра принимает чек-пойнт → ЧАТ ОТВЕЧАЕТ ОБУЧЕННЫМ РЕПЛИКОЙ
                              # (реплика переживает рестарт: ./dinet-web-mem.roi)
+                             # «Добавить документ»: локальный .txt/.md → RAG-память
+                             # (фрагменты ≤900 символов); «Что на устройстве» — счётчики и байты файлов
 # НАСТОЛЬНЫЙ Qt-КЛИЕНТ (правило GUI: Linux/Windows — Qt, Android — Compose):
 cargo build -p dinet-desktop
 python3 desktop/qt_chat.py

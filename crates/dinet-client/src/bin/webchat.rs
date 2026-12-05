@@ -315,13 +315,14 @@ struct ChatState {
     /// путь к gguf-модели (для train-потока; None если llama не собран/не задан).
     #[cfg(feature = "llama")]
     gguf_path: Option<PathBuf>,
-    /// каталог памяти (для файлов .lora.gguf рядом с .info/.roi);
-    /// читается только llama/p2p-потоками (без фич — мёртвое поле, это ожидаемо).
-    #[allow(dead_code)]
+    /// каталог памяти (для файлов .lora.gguf рядом с .info/.roi и для
+    /// `/api/device`: что именно осталось на устройстве).
     dir: PathBuf,
     /// LoRA-РЕЛЕЙ (общая память роя): чужих адаптеров собрано целиком.
     #[cfg(feature = "p2p")]
     lora_count: AtomicU64,
+    /// --p2p: инфосфера/адаптеры ходят по реальной сети (явный флаг).
+    p2p_on: bool,
     /// --net: эры роя идут СЕТЕВОГО моста (мой узел = один процессор эр);
     /// inline-эры (teach/фон) отключены — материал копится для сетевой эры.
     net_on: bool,
@@ -1674,6 +1675,72 @@ fn handle(
             drop(g);
             respond(out, "200 OK", "text/plain", if ok { "забыто" } else { "нет такого id" });
         }
+        // Импорт ЛОКАЛЬНОГО документа в «второй мозг»: тело — сырой UTF-8
+        // (не percent: документы длинные), только localhost/Origin прошли
+        // выше. Текст режется на фрагменты и остаётся в памяти устройства.
+        ("POST", "/api/doc") => {
+            if body.trim().is_empty() {
+                respond(out, "400 Bad Request", "text/plain", "пустой документ");
+                return;
+            }
+            let mut g = st.session.lock().expect("session lock");
+            match g.remember_document(&body, now_ts()) {
+                Ok(ids) if ids.is_empty() => {
+                    respond(out, "400 Bad Request", "text/plain", "документ пуст");
+                }
+                Ok(ids) => {
+                    let msg = if ids.len() == 1 {
+                        format!("добавлен 1 фрагмент (id {})", ids[0])
+                    } else {
+                        format!(
+                            "добавлено фрагментов: {} (id {}..{})",
+                            ids.len(),
+                            ids[0],
+                            ids[ids.len() - 1]
+                        )
+                    };
+                    respond(out, "200 OK", "text/plain", &msg);
+                }
+                Err(e) => {
+                    respond(out, "500 Internal Server Error", "text/plain", &format!("память: {e}"));
+                }
+            }
+        }
+        // «Что осталось на устройстве»: счётчики и байты ЛОКАЛЬНЫХ файлов.
+        // Сырые документы/чат/память в сеть не уходят; сеть — только --p2p/--net.
+        ("GET", "/api/device") => {
+            let (turns, pairs, mem) = {
+                let g = st.session.lock().expect("session lock");
+                (g.turns().len(), g.pending_pairs(), g.memory_count())
+            };
+            let (eras, cps) = {
+                let e = st.era.lock().expect("era lock");
+                (e.eras, e.cps)
+            };
+            let bytes = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let mem_path = st.dir.as_path();
+            let mem_bytes = bytes(mem_path);
+            let roi_bytes = bytes(&mem_path.with_extension("roi"));
+            let info_bytes = bytes(&mem_path.with_extension("info"));
+            let lora_bytes = bytes(&mem_path.with_extension("lora.gguf"));
+            let net = match (st.p2p_on, st.net_on) {
+                (false, false) => "выключена (по умолчанию; только явные --p2p/--net)",
+                (true, false) => "инфосфера/адаптеры (--p2p); вклад в эры выключен",
+                (false, true) => "эры роя (--net); инфосфера выключена",
+                (true, true) => "инфосфера + эры роя (--p2p --net)",
+            };
+            let text = format!(
+                "всё локально: чат, документы и память не уходят в сеть\n\
+                 память: {mem} фрагментов ({mem_bytes} Б на диске)\n\
+                 чат: {turns} ходов, пар обучения: {pairs}\n\
+                 рой: эр {eras}, чек-пойнтов {cps}\n\
+                 файлы: память {mem_bytes} Б, рой {roi_bytes} Б, \
+                 инфосфера {info_bytes} Б, LoRA {lora_bytes} Б\n\
+                 сеть: {net}\n\
+                 удаление: кнопка id в поиске памяти или /api/forget"
+            );
+            respond(out, "200 OK", "text/plain", &text);
+        }
         ("GET", "/api/stats") => {
             let (turns, pairs, mem, model_name) = {
                 let g = st.session.lock().expect("session lock");
@@ -1913,6 +1980,7 @@ fn main() {
         dir: PathBuf::from(&dir),
         #[cfg(feature = "p2p")]
         lora_count: AtomicU64::new(0),
+        p2p_on,
         net_on,
         #[cfg(feature = "p2p")]
         net_eras: AtomicU64::new(0),
@@ -2058,8 +2126,11 @@ h1{font-size:1.2rem;color:#7fd}#log{min-height:300px;border:1px solid #333;backg
 .line .form-control{width:auto;flex:1;min-width:200px}
 #st{color:#8a8;font-size:.85rem;margin-top:.6rem}
 .mem{color:#9bd4ff;margin-top:.4rem}small{color:#777}
+.note{color:#8a8;font-size:.85rem;margin:-.3rem 0 1rem}
+#dev{white-space:pre-wrap;color:#9bd4ff;font-size:.85rem;margin-top:.5rem}
 </style></head><body>
 <h1>DI-NET — децентрализованная нейросеть (всё локально)</h1>
+<div class="note">Документы, чат и память остаются на устройстве. Сеть — только явными флагами.</div>
 <div id="log"></div>
 <div class="line">
 <input id="msg" placeholder="сообщение («ай ви ди би» — микроязык роя)" class="form-control">
@@ -2074,7 +2145,13 @@ h1{font-size:1.2rem;color:#7fd}#log{min-height:300px;border:1px solid #333;backg
 <button class="btn btn-default" onclick="hist()">История</button>
 <button class="btn btn-default" onclick="stats()">Статистика</button>
 </div>
+<div class="line">
+<input id="doc" type="file" accept=".txt,.md,.csv,.log,text/plain" class="form-control">
+<button class="btn btn-default" onclick="importDoc()">Добавить документ</button>
+<button class="btn btn-default" onclick="device()">Что на устройстве</button>
+</div>
 <div id="mem"></div>
+<div id="dev"></div>
 <div id="st">…</div>
 <script>
 function add(html,who){var d=document.getElementById('log');var m=document.createElement('div');
@@ -2106,13 +2183,20 @@ function ask(){post('/api/ask',encodeURIComponent(document.getElementById('q').v
 .then(r=>r.text()).then(t=>{var s=t.trim().split('\n').map(x=>{var f=x.split('|');
 return f.length<3?'':'<div class="mem"><button class="sec" onclick="forget('+f[0]+')">'+f[0]+'</button> '+f[1]+' '+decodeURIComponent(f[2])+'</div>'}).join('');
 document.getElementById('mem').innerHTML=s||'<small>— пусто —</small>';});}
-function forget(id){post('/api/forget',String(id)).then(r=>r.text()).then(t=>{ask();stats();});}
+function forget(id){post('/api/forget',String(id)).then(r=>r.text()).then(t=>{ask();stats();device();});}
+function importDoc(){var f=document.getElementById('doc').files[0];if(!f)return;
+if(f.size>1000000){add('файл больше 1 МБ: разбейте его на части','a');return;}
+var r=new FileReader();
+r.onload=function(){post('/api/doc',r.result).then(x=>x.text()).then(t=>{
+add(t.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'a');stats();device();});};
+r.readAsText(f);}
+function device(){fetch('/api/device').then(r=>r.text()).then(t=>{document.getElementById('dev').textContent=t;});}
 function hist(){fetch('/api/history').then(r=>r.text()).then(t=>{document.getElementById('log').innerHTML='';
 t.trim().split('\n').map(x=>{var f=x.split('|');return {r:f[0],txt:decodeURIComponent(f[2]||'')}})
 .forEach(function(m){add(m.txt.replace(/&/g,'&amp;').replace(/</g,'&lt;'),m.r==='0'?'u':'a');});});}
 function stats(){fetch('/api/stats').then(r=>r.text()).then(t=>{document.getElementById('st').innerHTML=''
 ;var pairs={};t.trim().split('&').forEach(x=>{var f=x.split('=');pairs[f[0]]=f[1];});
-document.getElementById('st').textContent='ходов: '+pairs.turns+' | обучающих пар: '+pairs.pairs
+document.getElementById('st').textContent='ходов: '+pairs.turns+' | память: '+pairs.memory+' фрагментов | обучающих пар: '+pairs.pairs
 +' (учителя: '+pairs.teacher+') | эр роя: '+pairs.eras+' | чек-пойнтов: '+pairs.cps
 +' | точность реплики на общем eval: '+pairs.acc
 +' | фон: '+pairs.bg+' тиков (эры самообучения по таймеру)'
@@ -2129,6 +2213,7 @@ if(l && l.sheet && l.sheet.cssRules && l.sheet.cssRules.length){
     document.body.classList.replace('no-bs','has-bs');
 }
 })();
+stats();device();
 </script></body></html>"#;
 
 #[cfg(test)]

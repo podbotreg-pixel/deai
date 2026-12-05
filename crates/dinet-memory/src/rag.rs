@@ -12,6 +12,11 @@ use dinet_crypto::sha256;
 /// Размерность hash-эмбеддинга v0.
 pub const EMBED_DIM: usize = 256;
 
+/// Целевой размер фрагмента при импорте документа (символы UTF-8).
+/// Три фрагмента RAG-контекста остаются в пределах ~2.7k символов — это
+/// помещается в контекст лёгкой модели и не размывает hash-эмбеддинг.
+pub const DOC_CHUNK_CHARS: usize = 900;
+
 const P_DOC: &str = "rag:doc:";
 const P_NEXT: &str = "rag:next";
 
@@ -29,6 +34,42 @@ pub fn tokens(text: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Нарезать локальный документ на фрагменты ≤ `max_chars` символов.
+///
+/// Границы выбираются по абзацу, затем по строке, затем по пробелу —
+/// посреди слова не режем, если окно позволяет. Возвращает непустые
+/// фрагменты в исходном порядке; при склейке через пробел текст
+/// сохраняется (кроме пробелов/переводов строк на стыках).
+#[must_use]
+pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    let max = max_chars.max(1);
+    let mut rest = text.trim();
+    let mut chunks = Vec::new();
+    while !rest.is_empty() {
+        // байтовый конец окна ровно из `max` символов (или весь остаток)
+        let end = rest.char_indices().nth(max).map_or(rest.len(), |(i, _)| i);
+        if end == rest.len() {
+            chunks.push(rest.trim().to_string());
+            break;
+        }
+        let window = &rest[..end];
+        // не отрезаем меньше трети окна: лучше жёсткий рез по max
+        let split = window
+            .rfind("\n\n")
+            .map(|i| i + 2)
+            .or_else(|| window.rfind('\n').map(|i| i + 1))
+            .or_else(|| window.rfind(char::is_whitespace).map(|i| i + 1))
+            .filter(|&i| i >= end / 3)
+            .unwrap_or(end);
+        let part = rest[..split].trim();
+        if !part.is_empty() {
+            chunks.push(part.to_string());
+        }
+        rest = rest[split..].trim_start();
+    }
+    chunks
 }
 
 /// Hash-эмбеддинг текста (bag-of-tokens + 5-граммные префиксы, L2-норма).
@@ -212,6 +253,43 @@ mod tests {
         let empty = embed(" ");
         assert!(empty.iter().all(|x| *x == 0.0), "пустой текст → нулевой вектор");
         assert_eq!(dot(&empty, &a), 0.0);
+    }
+
+    #[test]
+    fn chunk_text_respects_limit_and_keeps_words() {
+        let text = "Первый абзац про спиновые волны и магноны.\n\n\
+                    Второй абзац: кодовая фраза проекта — янтарный кит.\n\n"
+            .repeat(12);
+        let chunks = chunk_text(&text, 140);
+        assert!(chunks.len() > 1, "длинный документ должен делиться");
+        assert!(
+            chunks.iter().all(|c| c.chars().count() <= 140),
+            "фрагмент больше лимита: {:?}",
+            chunks.iter().map(|c| c.chars().count()).collect::<Vec<_>>()
+        );
+        let joined = chunks.join(" ");
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(norm(&joined), norm(&text), "текст не потерялся при нарезке");
+        assert!(
+            chunks.iter().any(|c| c.contains("янтарный кит")),
+            "ключевая фраза осталась в одном фрагменте"
+        );
+    }
+
+    #[test]
+    fn chunk_text_unicode_and_edges() {
+        assert!(chunk_text("   \n\t ", 100).is_empty());
+        assert_eq!(chunk_text("  заметка  ", 100), vec!["заметка".to_string()]);
+        // без пробелов режем ровно по лимиту, не рвя UTF-8
+        let solid = "ж".repeat(205);
+        let chunks = chunk_text(&solid, 50);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 50));
+        assert_eq!(chunks.concat(), solid);
+        // граница абзаца предпочтительнее жёсткого реза
+        let two = format!("{}\n\n{}", "а".repeat(80), "б".repeat(80));
+        let chunks = chunk_text(&two, 100);
+        assert_eq!(chunks, vec!["а".repeat(80), "б".repeat(80)]);
     }
 
     #[test]

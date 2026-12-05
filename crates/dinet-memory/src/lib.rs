@@ -36,4 +36,6 @@ pub mod kv;
 pub mod rag;
 
 pub use kv::KvStore;
-pub use rag::{Doc, Retriever, EMBED_DIM, embed, dot, tokens};
+pub use rag::{
+    chunk_text, Doc, Retriever, DOC_CHUNK_CHARS, EMBED_DIM, dot, embed, tokens,
+};
