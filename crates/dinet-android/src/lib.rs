@@ -61,6 +61,9 @@ const P_LAST_ROSTER: &str = "рой:last_roster";
 /// KV-ключ: время последнего контакта с роем (unix-сек, u64 LE) —
 /// «видели N мин назад» на экране «Рой».
 const P_LAST_SEEN: &str = "рой:last_seen";
+/// KV-ключ: локальное состояние узла (`dinet-node-state v1`: репутация
+/// пиров + DP-счётчик). Переживает рестарт, на провод не уходит.
+const P_NODE_STATE: &str = "рой:node_state";
 
 /// f32-массив → little-endian байты (формат KV `рой:adapter`/`рой:proxy`).
 fn kv_f32(v: &[f32]) -> Vec<u8> {
@@ -160,6 +163,11 @@ impl PhoneCore {
                 }
             }
         }
+        // Локальное состояние узла: репутация пиров и израсходованный ε.
+        // Без него рестарт обнулял бы Sybil-цену и DP-бюджет.
+        if let Some(st) = kv.get(P_NODE_STATE) {
+            let _ = node.load_state_text(&String::from_utf8_lossy(&st));
+        }
         let model = ToyChatModel::trained(ToyModel {
             base: node.base.clone(),
             adapter: node.adapter.clone(),
@@ -257,6 +265,7 @@ impl PhoneCore {
             mine[0].proxy = old_proxy;
         }
         self.node = mine.remove(0);
+        self.persist_node_state();
         self.eras += 1;
         // материал этой эры учтён: фоновый воркер не повторит её зря;
         // счётчик эр — в KV КАЖДУЮ эру (иначе рестарт сбивает ритм reveal)
@@ -338,6 +347,14 @@ impl PhoneCore {
     fn persist_proxy(&mut self) {
         let pb = kv_f32(&self.node.proxy.as_vec());
         let _ = self.kv.put(P_PROXY, &pb);
+    }
+
+    /// Локальное состояние узла → KV (репутация пиров + DP-счётчик):
+    /// рестарт процесса не обнуляет Sybil-цену и израсходованный ε.
+    /// Best-effort: сбой KV не ломает уже применённый чек-пойнт.
+    fn persist_node_state(&mut self) {
+        let state = self.node.state_text();
+        let _ = self.kv.put(P_NODE_STATE, state.as_bytes());
     }
 
     /// Счётчики для GUI одной строкой.
@@ -498,6 +515,39 @@ mod tests {
         let _ = std::fs::remove_file(dir2.with_extension("рой"));
     }
 
+    /// Репутация пиров и DP-счётчик переживают рестарт процесса: без
+    /// персиста рестарт обнулял Sybil-цену и бюджет ε.
+    #[test]
+    fn node_state_survives_restart() {
+        use dinet_node::reputation::PeerRep;
+        let dir = tmp("state");
+        let mut a = PhoneCore::open(&dir).unwrap();
+        let peer = NodeId::sim(42);
+        a.node.dp_eps_spent = 6.25;
+        a.node.dp_releases = 3;
+        a.node.reps.insert(
+            peer,
+            PeerRep { score: 9, work_eras: 2, pot_faults: 1, audit_faults: 0, last_era: 4 },
+        );
+        a.persist_node_state();
+        let id = a.node.id;
+        drop(a);
+
+        let b = PhoneCore::open(&dir).unwrap();
+        assert_eq!(b.node.id, id, "личность пережила рестарт");
+        assert_eq!(b.node.dp_eps_spent.to_bits(), 6.25f32.to_bits(), "ε потерян");
+        assert_eq!(b.node.dp_releases, 3);
+        let r = b.node.rep_of(peer);
+        assert_eq!(r.score, 9);
+        assert_eq!(r.work_eras, 2);
+        assert_eq!(r.pot_faults, 1);
+        assert_eq!(r.last_era, 4);
+        assert!(!b.node.reps.contains_key(&b.node.id), "self не восстанавливается");
+        drop(b);
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("рой"));
+    }
+
     /// Детерминированная локальная личность для тестов ТРАЕКТОРИИ эр:
     /// DSL-носители эры зависят от id, поэтому при случайном id возможна
     /// деградация и защитный отказ от чек-пойнта. Личность (seed) при этом
@@ -564,6 +614,13 @@ mod tests {
         assert_eq!(core.kv.get("рой:cps").unwrap().len(), 4);
         assert_eq!(core.kv.get("рой:eras").unwrap().len(), 4);
         assert!(core.kv.get("рой:adapter").is_some());
+        // Состояние узла пишется после КАЖДОЙ эры (в т.ч. masked)
+        let st = core.kv.get(P_NODE_STATE).expect("состояние узла не персистится");
+        assert!(
+            String::from_utf8_lossy(&st).starts_with(dinet_node::persist::STATE_MAGIC),
+            "чужой формат состояния: {:?}",
+            String::from_utf8_lossy(&st)
+        );
     }
 
     /// CamoMark-watermark (M4): до эр знак НЕ подтверждён (свежий

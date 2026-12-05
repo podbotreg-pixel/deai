@@ -354,6 +354,10 @@ fn era_tick(era: &Arc<Mutex<EraNode>>) {
     let r = &reports[0];
     e.node = mine.remove(0);
     e.eras += 1;
+    // Репутация пиров и DP-счётчик — в рой-KV после КАЖДОЙ эры (masked
+    // тоже): рестарт не должен обнулять локальное доверие и бюджет ε.
+    let state = e.node.state_text();
+    let _ = e.kv.put("рой:node_state", state.as_bytes());
     match r.checkpoint_id {
         Some(_) => {
             e.cps += 1;
@@ -1079,7 +1083,7 @@ fn p2p_lora_thread(
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| u64::try_from(d.as_secs()).unwrap_or(0))
+                .map(|d| d.as_secs())
                 .unwrap_or(0);
             let len = md.len();
             if home_seen != Some((mtime, len)) {
@@ -1117,7 +1121,7 @@ fn p2p_lora_thread(
             println!("[train-p2p #{tick_n}] отброшено мусора: {}", rep.rejected);
         }
         // (диагностика роя) раз в 5 тиков — пульс канала CH_BLOB
-        if tick_n % 5 == 0 {
+        if tick_n.is_multiple_of(5) {
             println!(
                 "[lora-dbg #{}]| in={} bad={} taken={} asked={} serve={} have={} announced={} pulling={} relayed={}",
                 tick_n, rep.frames_in, rep.frame_drop, rep.taken, rep.asked, rep.serve, rep.have_out, rep.announced,
@@ -1208,6 +1212,15 @@ fn net_eras_thread(
         .unwrap_or(0);
     let minion = *roster.iter().min().expect("состав непуст");
     let cfg = SimConfig::default();
+    // Локальное состояние СЕТЕВОГО узла (репутация пиров + ε): ключ
+    // отдельный от локальных эр — сетевой и локальный узлы живут разными
+    // картами доверия (у них разный состав наблюдаемых пиров).
+    if let Some(st) = kv_net.get("net:node_state") {
+        let n = node.load_state_text(&String::from_utf8_lossy(&st));
+        if n > 0 {
+            println!("[net] RESTORE состояние роя: пиров с репутацией {n}");
+        }
+    }
     println!(
         "[net] узел {me}: состав {roster:?} (минёр {minion}), эр в счётчике {eras0}, реестр {:?} (нотариев ≥ {})",
         reg_path.display(),
@@ -1252,6 +1265,9 @@ fn net_eras_thread(
             eras_cur = eras_cur.saturating_add(1);
         }
         let _ = kv_net.put("net:eras", &eras_cur.saturating_add(1).to_le_bytes());
+        // Состояние сетевого узла — после каждой эры (репутация/ε).
+        let nstate = mine[0].state_text();
+        let _ = kv_net.put("net:node_state", nstate.as_bytes());
         st.net_eras.fetch_add(1, Ordering::Relaxed);
         let reveal = r.checkpoint_id.is_some();
         println!(
@@ -1837,6 +1853,14 @@ fn main() {
         if vals.len() == dinet_fl::toy_llm::LoRAAdapter::num_params() {
             node.adapter = dinet_fl::toy_llm::LoRAAdapter::from_vec(&vals);
             println!("RESTORE рой-реплика из {roi_path:?}: эр {eras}, чек-пойнтов {cps}");
+        }
+    }
+    // Локальное состояние узла (репутация пиров + израсходованный ε):
+    // без него рестарт обнулял бы Sybil-цену и DP-бюджет.
+    if let Some(st) = kv.get("рой:node_state") {
+        let n = node.load_state_text(&String::from_utf8_lossy(&st));
+        if n > 0 {
+            println!("RESTORE состояние роя: пиров с репутацией {n}");
         }
     }
     let era = EraNode {
