@@ -204,6 +204,7 @@ cargo run -p dinet-agent --features llama --bin cua-llm -- ~/models/qwen2.5-3b-i
 - `docs/RESILIENCE.md` — исчерпывающая матрица «что сломали → что произойдёт».
 - `docs/PROTOCOL.md` — wire-спецификация v0.
 - `docs/ROADMAP.md` — фазы M0–M4 с Definition of Done.
+- `STRATEGY.md` — привлечение пользователей, рост и curriculum обучения сети.
 
 ## Статус
 
