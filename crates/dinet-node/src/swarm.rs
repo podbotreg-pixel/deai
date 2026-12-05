@@ -36,6 +36,7 @@ use dinet_fl::{krum_select, norm2, Lcg};
 use dinet_proto::{Frame, MsgType, Payload, SENDER_LEN};
 
 use crate::registry_phase::{era_notary_collect, era_notary_seal};
+use crate::reg_sync::{reg_sync_rounds, NET_SYNC_PAUSE_MS, NET_SYNC_ROUNDS};
 use crate::reputation::{check_pot, PeerRep, POT_BAN_FAULTS};
 use crate::transport::{Transport, CH_ANNOUNCE, CH_CARRIER, CH_LAZY, CH_SHARES, CH_VOTES};
 use dinet_registry::RegistryLog;
@@ -546,6 +547,23 @@ pub fn run_net_era(
     // --- ФАЗА F: печать reveal-эры в реестр клиента (шов между рассылкой
     //     и сбором печатей держит бар: мост асинхронен)
     if (era + 1).is_multiple_of(cfg.reveal_every) {
+        // ФАЗА H (догон) — ДО печати: все участники уже на барьере 5,
+        // головы зафиксированы, эра ещё не добавила запись. Вошедший с
+        // середины получает хвост у пиров и печатает с ТОЙ ЖЕ головой;
+        // append на чужих байтах заново проверяет цепочку/подписи/кворум.
+        let (rounds, pause) = if transport.async_delivery() {
+            (NET_SYNC_ROUNDS, NET_SYNC_PAUSE_MS)
+        } else {
+            (1, 0)
+        };
+        reg_sync_rounds(
+            mine,
+            roster,
+            transport,
+            std::slice::from_mut(reg),
+            rounds,
+            pause,
+        );
         era_notary_seal(mine, roster, transport, era, cfg, &mids, std::slice::from_mut(reg));
         net_bar(&mut mine[0], roster, transport, era, miner, 6);
         era_notary_collect(mine, roster, transport, era, cfg, &mids, std::slice::from_mut(reg));

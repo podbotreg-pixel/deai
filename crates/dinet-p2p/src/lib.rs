@@ -1749,6 +1749,10 @@ impl dinet_node::transport::Transport for GossipLink {
             .map(|f| f.raw)
             .collect()
     }
+
+    fn async_delivery(&self) -> bool {
+        true
+    }
 }
 
 /// Тело сетевого потока моста (own tokio-рантайм на своей ните).
@@ -1911,6 +1915,10 @@ impl dinet_node::transport::Transport for GossipBridge {
             .drain(..)
             .map(|f| f.raw)
             .collect()
+    }
+
+    fn async_delivery(&self) -> bool {
+        true
     }
 }
 
@@ -2350,6 +2358,138 @@ mod tests {
         assert!(
             !recs.entries().is_empty(),
             "REVEAL-запись не доехала до реестра новичка"
+        );
+    }
+
+    /// Вход в СЕРЕДИНУ цепочки: к приходу новичка у смотрителей уже есть
+    /// REVEAL-запись. Фаза H перед нотарной печатью отдаёт новичку хвост,
+    /// и его реестр становится бит-в-бит префиксом реестра смотрителей.
+    /// До фикса пустой реестр строил канон seq=0/parent=GENESIS — печати
+    /// сети браковались, `<base>.net-reg` оставался пустым.
+    #[test]
+    fn keeper_mid_chain_join_catches_up_registry() {
+        let _net = dinet_testkit::lock_net();
+        let dir =
+            std::env::temp_dir().join(format!("dinet-catchup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Смотрители 0..2 + новичок 7. Сиды 0x60+id — уникальны для сьюта
+        // (mdns на loopback иначе связывает чужие рои).
+        let seed_of = |id: u16| [0x60u8.wrapping_add(id as u8); 32];
+        let mut bridges = Vec::new();
+        for id in [0u16, 1, 2, 7] {
+            let seed = seed_of(id);
+            bridges.push(GossipBridge::spawn(nid(seed), seed).expect("мост"));
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    let a = bridges[j].addr.clone().unwrap();
+                    bridges[i].dial(a);
+                }
+            }
+        }
+        let addrs: Vec<_> = bridges[..3].iter().map(|b| b.addr.clone().unwrap()).collect();
+        for a in addrs {
+            bridges[3].dial(a);
+        }
+        std::thread::sleep(Duration::from_millis(1600));
+
+        // Каждая 2-я эра — REVEAL: первая запись появляется рано, следующие
+        // дают новичку, вошедшему в середину, свежую печать.
+        let cfg = SimConfig { reveal_every: 2, ..SimConfig::default() };
+        let (tx, rx) = std::sync::mpsc::channel::<(u16, Result<Vec<(u32, Vec<NodeId>)>, String>)>();
+        for id in 0..3u16 {
+            let b = bridges.remove(0);
+            let reg = dir.join(format!("r{id}.dlog"));
+            let txc = tx.clone();
+            let cfg2 = cfg;
+            let seed = seed_of(id);
+            std::thread::spawn(move || {
+                let out = swarm_net::keeper_worker(
+                    nid(seed),
+                    id == 0,
+                    seed,
+                    b,
+                    &reg,
+                    cfg2,
+                    2026,
+                    0,
+                    None,
+                    10,
+                    false,
+                );
+                let _ = txc.send((id, out.map(|_| Vec::new())));
+            });
+        }
+
+        // Ждём ПЕРВУЮ запись смотрителей — новичок должен войти именно в
+        // середину цепочки, а не до первой печати (как keeper_dynamic_join).
+        let reg0 = dir.join("r0.dlog");
+        let deadline = std::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            let ready = dinet_registry::RegistryLog::open(
+                &reg0,
+                dinet_node::registry_phase::notary_min(3),
+            )
+            .map(|log| !log.is_empty())
+            .unwrap_or(false);
+            if ready {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "смотрители не напечатали первую запись за 45с"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let jb = bridges.remove(0);
+        let jreg = dir.join("r7.dlog");
+        let jreg_thread = jreg.clone();
+        let jseed = seed_of(7);
+        std::thread::spawn(move || {
+            let res = joiner_run(nid(jseed), jseed, jb, &jreg_thread, &cfg);
+            let _ = tx.send((7, res));
+        });
+
+        let mut joiner_joined = false;
+        for _ in 0..4 {
+            let (id, res) = rx
+                .recv_timeout(Duration::from_secs(120))
+                .expect("участник отчитался");
+            let joined = res.unwrap_or_else(|e| panic!("участник {id}: {e}"));
+            if id == 7 {
+                assert!(!joined.is_empty(), "новичок не участвовал ни в одной эре");
+                joiner_joined = true;
+            }
+        }
+        assert!(joiner_joined, "новичок не отчитался");
+
+        // Реестр новичка: догнал существующую цепочку и дописал свою
+        // REVEAL-запись. Проверка — бит-в-бит префикс смотрителя.
+        let jlog = dinet_registry::RegistryLog::open(
+            &jreg,
+            dinet_node::registry_phase::notary_min(3),
+        )
+        .expect("реестр новичка читается");
+        let klog = dinet_registry::RegistryLog::open(
+            &reg0,
+            dinet_node::registry_phase::notary_min(3),
+        )
+        .expect("реестр смотрителя читается");
+        assert!(
+            jlog.len() >= 2,
+            "реестр новичка не догнал цепочку: {} записей (у смотрителя {})",
+            jlog.len(),
+            klog.len()
+        );
+        assert!(jlog.len() <= klog.len(), "новичок впереди смотрителя");
+        assert_eq!(
+            jlog.entries(),
+            &klog.entries()[..jlog.len()],
+            "реестр новичка не префикс цепочки смотрителя"
         );
     }
 

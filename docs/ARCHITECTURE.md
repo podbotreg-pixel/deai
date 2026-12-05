@@ -294,7 +294,11 @@ Wi-Fi unmetered; эра (`PhoneCore::bg_tick`) только по новому м
   участвует в эрах на реальном TCP+gossipsub и уходит после REVEAL
   (реестр вклада — append-only `<base>.net-reg`); гейты вклада общие
   (батарея ≥70%, термал <44°C, Wi-Fi unmetered), manifest требует
-  только INTERNET.
+  только INTERNET. При входе в СЕРЕДИНУ цепочки реестр догоняется
+  фазой H (`RegAsk/RegOffer`) перед нотарной печатью reveal-эры:
+  новичок получает хвост у пиров, `append` перепроверяет
+  seq/parent/подписи/кворум, поэтому `<base>.net-reg` — проверяемый
+  префикс цепочки роя, а не пустая метрика.
 - **Крипто:** ed25519-dalek, X25519 + Noise, SHA-256 content addressing, Merkle.
 - **Хранилище:** SQLite (+sqlite-vec для RAG), локальные логи append-only.
 - **Лицензии:** ядро AGPL-3.0 (анти-приватизация), SDK/протокол Apache-2.0.

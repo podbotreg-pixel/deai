@@ -16,7 +16,7 @@ use dinet_node::swarm::{Node, PeerBook, SimConfig};
 use dinet_p2p::swarm_net::{client_join_session, wave_until_quiet};
 use dinet_registry::RegistryLog;
 
-use crate::{P_LAST_ROSTER, P_LAST_SEEN, PhoneCore};
+use crate::{P_LAST_ROSTER, P_LAST_SEEN, P_NET_REG, PhoneCore};
 
 /// Волновой бюджет: минимум итераций (≈3.5с — mesh graft) и максимум
 /// (≈6.3с); тик волны ≈70мс. Меньше минимума затихать нельзя: раньше
@@ -97,10 +97,18 @@ impl PhoneCore {
                 // (репутация/ε) тоже персистим — частичный прогресс не теряем
                 self.persist_proxy();
                 self.persist_node_state();
+                let _ = self
+                    .kv
+                    .put(P_NET_REG, &(reg.len() as u32).to_le_bytes());
                 return Err(e);
             }
         };
         self.node = node;
+        // реестр сети после сессии: метрика экрана «Рой» (append-only файл,
+        // при входе с середины догоняется фазой H перед печатью)
+        let _ = self
+            .kv
+            .put(P_NET_REG, &(reg.len() as u32).to_le_bytes());
         // EFFEKT-прокси телефона персистит: глубина копится сессиями
         // (рестарт процесса не сбивает — KV «рой:proxy»)
         self.persist_proxy();

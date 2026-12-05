@@ -20,6 +20,16 @@ use crate::transport::{CH_REG, Transport};
 use dinet_proto::{MsgType, Payload};
 use dinet_registry::{decode_record, encode_record, RegistryLog};
 
+/// Бюджет одного RegOffer — половина лимита кадра (теги/varint + запас),
+/// чтобы длинный реестр не превращался в один отвергнутый кадр.
+const OFFER_BUDGET: usize = dinet_proto::MAX_REG_OFFER / 2;
+
+/// Раундов догона на реальном (асинхронном) мосте: оффер, отправленный
+/// в ответ на ask, приходит позже первого collect — нужен повтор.
+pub const NET_SYNC_ROUNDS: u32 = 6;
+/// Пауза между раундами реального догона (доставка/очереди моста).
+pub const NET_SYNC_PAUSE_MS: u64 = 60;
+
 /// Отчёт фазы по узлу.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegSyncReport {
@@ -64,14 +74,22 @@ pub fn reg_sync(
                     if *have >= my {
                         continue; // просивший не отстаёт от нас
                     }
-                    // хвост: записи, которых у него нет (по индексам seq)
+                    // хвост: записи, которых у него нет (по индексам seq).
+                    // Кадр RegOffer не должен упираться в MAX_REG_OFFER:
+                    // длинный хвост отдаём порциями, остаток — следующим
+                    // раундом (reg_sync_rounds у отставшего).
                     let from = *have as usize;
-                    let records: Vec<Vec<u8>> = regs[idx]
-                        .entries()
-                        .iter()
-                        .skip(from)
-                        .map(encode_record)
-                        .collect();
+                    let mut records = Vec::new();
+                    let mut budget = OFFER_BUDGET;
+                    for rec in regs[idx].entries().iter().skip(from) {
+                        let enc = encode_record(rec);
+                        let cost = enc.len() + 8; // тег/вид/varint длины
+                        if !records.is_empty() && cost > budget {
+                            break;
+                        }
+                        budget = budget.saturating_sub(cost);
+                        records.push(enc);
+                    }
                     if records.is_empty() {
                         continue;
                     }
@@ -117,6 +135,15 @@ fn accept_records(me: &mut Node, reg: &mut RegistryLog, records: &[Vec<u8>]) {
             me.rejected_frames += 1;
             break; // брак в пачке: оффер дальше не читаем
         };
+        // Несколько пиров отвечают ОДНИМ И ТЕМ ЖЕ хвостом — дубликат
+        // уже принятой записи не ошибка и не повод для минуса.
+        if reg
+            .entries()
+            .iter()
+            .any(|a| a.entry.checkpoint_id == rec.entry.checkpoint_id)
+        {
+            continue;
+        }
         // append пере-проверяет: seq/parent-цепочку, подписи печатей,
         // кворум distinct pubkey — чужой байт не влить
         if reg.append(rec).is_err() {
@@ -124,6 +151,44 @@ fn accept_records(me: &mut Node, reg: &mut RegistryLog, records: &[Vec<u8>]) {
             break; // форк/дыра: с этим оффером покончено
         }
     }
+}
+
+/// Несколько раундов ФАЗЫ H. На синхронном транспорте хватает одного;
+/// на реальном мосте доставка асинхронна, поэтому раунды повторяются:
+/// ask → offer может не успеть в первый collect. Если `pause_ms == 0`
+/// (симуляция), лишние раунды прекращаются, как только реестр перестал
+/// расти; при `pause_ms > 0` участник остаётся доступен все раунды —
+/// иначе отставший с длинным хвостом не получит следующую порцию.
+pub fn reg_sync_rounds(
+    mine: &mut [Node],
+    all_ids: &[NodeId],
+    transport: &mut dyn Transport,
+    regs: &mut [RegistryLog],
+    rounds: u32,
+    pause_ms: u64,
+) -> Vec<RegSyncReport> {
+    let rounds = rounds.max(1);
+    let from: Vec<usize> = regs.iter().map(RegistryLog::len).collect();
+    let mut prev = from.clone();
+    for round in 0..rounds {
+        let _ = reg_sync(mine, all_ids, transport, regs);
+        let now: Vec<usize> = regs.iter().map(RegistryLog::len).collect();
+        let grew = now.iter().zip(&prev).any(|(a, b)| a > b);
+        prev = now;
+        if round + 1 == rounds {
+            break;
+        }
+        if pause_ms == 0 && !grew {
+            break; // синхронный транспорт: всё, что могло, уже прицепилось
+        }
+        if pause_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        }
+    }
+    regs.iter()
+        .enumerate()
+        .map(|(idx, reg)| RegSyncReport { from: from[idx], to: reg.len() })
+        .collect()
 }
 
 #[cfg(test)]
