@@ -40,9 +40,15 @@
 Лендинг с тем же оффером — `site/index.html`; локальный просмотр:
 `python3 -m http.server 8081 --directory site` → http://localhost:8081.
 
+Проверяемые цифры, а не обещания:
+`cargo run -p dinet-client --bin eval-baseline` (toy-точность до/после
+обучения + RAG hit@1/hit@3/MRR, фиксированные сиды, без сети).
+Результаты и ограничения — [`MODEL_CARD.md`](MODEL_CARD.md).
+
 ## Структура репозитория
 
 ```
+MODEL_CARD.md         model card v0: toy-v0, метрики, ограничения, приватность
 site/                 лендинг «приватный второй мозг»: один самодостаточный
                       index.html без сборки и внешних запросов
 docs/                 архитектура, протокол, устойчивость, дорожная карта
@@ -62,7 +68,8 @@ crates/
   dinet-chat/         чат-сессия: история, RAG-контекст хода, буфер speak→learn;
                       `ChatModel` — точка прикрепления llama.cpp
   dinet-client/       клиент: чат → speak→learn → локальный fit → подписанный вклад
-                      в рой; webchat (браузерная оболочка) и clientswarm
+                      в рой; webchat (браузерная оболочка), clientswarm,
+                      eval-baseline (публичные метрики toy-v0/RAG)
   dinet-p2p/          РЕАЛЬНАЯ сеть: libp2p (TCP+Noise+Yamux+gossipsub) под кадрами
                       dinet-proto; GossipBridge реализует трейт Transport
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,

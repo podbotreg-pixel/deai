@@ -40,6 +40,7 @@
 //!
 //! std-only: никаких внешних зависимостей, как весь workspace.
 
+pub mod eval;
 pub mod infosync;
 pub mod lorasync;
 
