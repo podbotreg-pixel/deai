@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a0e13">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>DI-NET — приватный второй мозг</title>
+<meta name="description" content="DI-NET — локальный ИИ с памятью по вашим документам. Бесплатно, без аккаунтов и телеметрии. Сеть — только по явному согласию.">
+<link rel="icon" href="data:,">
+<style>
+  :root{
+    --bg:#0a0e13; --panel:#111820; --panel2:#0d131a; --line:#223040;
+    --text:#e6edf3; --muted:#9aa7b4; --green:#6ee7a8; --blue:#7cc4ff;
+    --green-dim:#16352a; --blue-dim:#122536;
+    --radius:16px; --max:1080px;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}
+  body{
+    margin:0; background:var(--bg); color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,sans-serif;
+    line-height:1.6; -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--blue); text-decoration:none}
+  a:hover{text-decoration:underline}
+  a:focus-visible,button:focus-visible{outline:2px solid var(--green); outline-offset:3px; border-radius:6px}
+  .wrap{max-width:var(--max); margin:0 auto; padding:0 24px}
+  header{border-bottom:1px solid var(--line); background:rgba(10,14,19,.86); backdrop-filter:blur(8px); position:sticky; top:0; z-index:10}
+  .nav{display:flex; align-items:center; gap:24px; min-height:64px; flex-wrap:wrap}
+  .brand{display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:.04em; color:var(--text)}
+  .brand:hover{text-decoration:none}
+  .mark{width:26px; height:26px; display:block}
+  .nav nav{display:flex; gap:18px; margin-left:auto; flex-wrap:wrap; font-size:.92rem}
+  .nav nav a{color:var(--muted)}
+  .nav nav a:hover{color:var(--text); text-decoration:none}
+  .nav .gh{color:var(--green)}
+  main{padding:64px 0 80px}
+  .hero{display:grid; grid-template-columns:1.05fr .95fr; gap:56px; align-items:center}
+  .badge{display:inline-flex; align-items:center; gap:8px; padding:6px 12px; border:1px solid var(--line);
+    border-radius:999px; color:var(--muted); font-size:.8rem; letter-spacing:.02em; background:var(--panel2)}
+  .dot{width:7px; height:7px; border-radius:50%; background:var(--green); box-shadow:0 0 10px var(--green)}
+  h1{font-size:clamp(2.2rem,5vw,3.55rem); line-height:1.08; letter-spacing:-.03em; margin:18px 0 18px}
+  h1 .accent{color:var(--green)}
+  .lead{font-size:1.12rem; color:var(--muted); max-width:34rem; margin:0 0 28px}
+  .cta{display:flex; gap:12px; flex-wrap:wrap; align-items:center}
+  .btn{display:inline-block; padding:12px 20px; border-radius:10px; font-weight:600; border:1px solid transparent; cursor:pointer}
+  .btn-primary{background:var(--green); color:#07110c}
+  .btn-primary:hover{background:#8bf0bb; text-decoration:none}
+  .btn-ghost{background:transparent; color:var(--text); border-color:var(--line)}
+  .btn-ghost:hover{border-color:var(--muted); text-decoration:none}
+  .fine{margin-top:18px; color:var(--muted); font-size:.86rem}
+  .chat{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden;
+    box-shadow:0 24px 70px rgba(0,0,0,.35)}
+  .chat-head{display:flex; align-items:center; gap:8px; padding:12px 16px; border-bottom:1px solid var(--line);
+    color:var(--muted); font-size:.8rem}
+  .lights{display:flex; gap:6px; margin-right:6px}
+  .lights i{width:9px; height:9px; border-radius:50%; background:#2a3a4b; display:block}
+  .lights i:first-child{background:#3b4c5e}
+  .chat-body{padding:18px 16px 20px; display:flex; flex-direction:column; gap:12px}
+  .msg{padding:10px 14px; border-radius:12px; font-size:.94rem; max-width:92%}
+  .msg.user{background:#1a2c42; align-self:flex-end; border-bottom-right-radius:4px}
+  .msg.bot{background:#151f2b; border:1px solid var(--line); align-self:flex-start; border-bottom-left-radius:4px}
+  .msg .src{display:block; margin-top:8px; color:var(--muted); font-size:.76rem}
+  .lock{display:inline-flex; align-items:center; gap:6px; margin-left:auto; color:var(--green); font-size:.76rem}
+  .lock svg{width:13px; height:13px}
+  .ttfua{display:flex; justify-content:space-between; gap:12px; padding:10px 16px; border-top:1px solid var(--line);
+    color:var(--muted); font-size:.76rem; flex-wrap:wrap}
+  .ttfua b{color:var(--green); font-weight:600}
+  section{padding:72px 0 0}
+  .eyebrow{color:var(--green); font-size:.78rem; letter-spacing:.14em; text-transform:uppercase; font-weight:700}
+  h2{font-size:clamp(1.6rem,3.2vw,2.25rem); line-height:1.15; letter-spacing:-.02em; margin:10px 0 14px}
+  .sub{color:var(--muted); max-width:44rem; margin:0 0 30px}
+  .grid{display:grid; grid-template-columns:repeat(3,1fr); gap:18px}
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:22px}
+  .card h3{margin:0 0 8px; font-size:1.05rem}
+  .card p{margin:0; color:var(--muted); font-size:.92rem}
+  .num{display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border-radius:8px;
+    background:var(--green-dim); color:var(--green); font-weight:700; font-size:.9rem; margin-bottom:14px}
+  .steps{display:grid; grid-template-columns:1fr 1fr; gap:18px; align-items:start}
+  .terminal{background:#060a0e; border:1px solid var(--line); border-radius:var(--radius); overflow:hidden}
+  .term-head{display:flex; align-items:center; gap:10px; padding:10px 14px; border-bottom:1px solid var(--line);
+    color:var(--muted); font-size:.78rem}
+  .term-head button{margin-left:auto; background:var(--panel); color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:5px 10px; font:inherit; font-size:.78rem; cursor:pointer}
+  .term-head button:hover{border-color:var(--muted)}
+  pre{margin:0; padding:18px; overflow-x:auto; color:#cfe9dd; font-size:.92rem}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .term-note{padding:0 14px 14px; color:var(--muted); font-size:.8rem}
+  ol.steps-list{margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:18px}
+  ol.steps-list li{display:flex; gap:14px}
+  ol.steps-list .num{flex:0 0 auto; margin:0}
+  ol.steps-list h3{margin:0 0 4px; font-size:1rem}
+  ol.steps-list p{margin:0; color:var(--muted); font-size:.9rem}
+  .honest{display:grid; grid-template-columns:repeat(3,1fr); gap:18px}
+  .honest .card{background:var(--panel2)}
+  .honest h3{color:var(--text)}
+  .honest .tag{display:inline-block; font-size:.72rem; color:var(--muted); border:1px solid var(--line);
+    border-radius:999px; padding:2px 9px; margin-bottom:12px}
+  footer{border-top:1px solid var(--line); margin-top:80px; padding:28px 0 40px; color:var(--muted); font-size:.85rem}
+  .foot{display:flex; justify-content:space-between; gap:18px; flex-wrap:wrap}
+  .foot nav{display:flex; gap:16px; flex-wrap:wrap}
+  .foot a{color:var(--muted)}
+  .foot a:hover{color:var(--text)}
+  @media (max-width:900px){
+    .hero{grid-template-columns:1fr; gap:36px}
+    .grid,.honest{grid-template-columns:1fr}
+    .steps{grid-template-columns:1fr}
+    main{padding-top:40px}
+    section{padding-top:52px}
+    .nav nav{width:100%; margin-left:0; gap:14px}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#top" aria-label="DI-NET — на главную">
+      <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+        <circle cx="16" cy="16" r="13" fill="none" stroke="#6ee7a8" stroke-width="2"/>
+        <circle cx="16" cy="16" r="4" fill="#6ee7a8"/>
+        <circle cx="16" cy="4" r="2.4" fill="#7cc4ff"/>
+        <circle cx="27" cy="22" r="2.4" fill="#7cc4ff"/>
+        <circle cx="5" cy="22" r="2.4" fill="#7cc4ff"/>
+        <path d="M16 6.5v5M25 20.5l-6-2.5M7 20.5l6-2.5" stroke="#7cc4ff" stroke-width="1.4"/>
+      </svg>
+      DI-NET
+    </a>
+    <nav aria-label="Разделы">
+      <a href="#benefits">Польза</a>
+      <a href="#how">Как работает</a>
+      <a href="#honest">Честно</a>
+      <a class="gh" href="https://github.com/podbotreg-pixel/deai">GitHub ↗</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <div class="wrap">
+    <div class="hero">
+      <div>
+        <span class="badge"><span class="dot"></span> v0 · локально · без аккаунтов</span>
+        <h1>Ваш личный ИИ <span class="accent">не уходит</span> в облако.</h1>
+        <p class="lead">
+          DI-NET — приватный «второй мозг». Загрузите документы и заметки — и спрашивайте
+          своими словами. Память, чат и обучение остаются на вашем устройстве.
+        </p>
+        <div class="cta">
+          <a class="btn btn-primary" href="#start">Запустить локально</a>
+          <a class="btn btn-ghost" href="#how">Как это работает</a>
+        </div>
+        <p class="fine">Бесплатно · без регистрации · без телеметрии · open source</p>
+      </div>
+
+      <div class="chat" aria-label="Пример локального ответа по документам">
+        <div class="chat-head">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          DI-NET · локальный чат
+          <span class="lock">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>
+            </svg>
+            только это устройство
+          </span>
+        </div>
+        <div class="chat-body">
+          <div class="msg user">Когда публичный запуск «Полярной совы»?</div>
+          <div class="msg bot">
+            В ваших документах: <strong>14 марта</strong>. Ответственная за релиз — Ника,
+            бюджет пилота — 3 млн ₽.
+            <span class="src">источник: заметки-о-запуске.md · найдено локально</span>
+          </div>
+        </div>
+        <div class="ttfua">
+          <span>TTFUA <b>0.13 с</b> до первого ответа по документам</span>
+          <span>сеть: <b>выключена</b></span>
+        </div>
+      </div>
+    </div>
+
+    <section id="benefits">
+      <div class="eyebrow">Зачем</div>
+      <h2>Документы превращаются в память, которой можно доверять.</h2>
+      <p class="sub">
+        Не «ещё один чат». Личный помощник, который знает ваши файлы, учится вашим
+        правилам и не отправляет сырые данные в сеть.
+      </p>
+      <div class="grid">
+        <article class="card">
+          <div class="num">01</div>
+          <h3>Спросите свои файлы</h3>
+          <p>
+            .md, .txt, .csv и заметки режутся на фрагменты ≤900 символов и ищутся
+            локально. Ответ приходит с источником — без облака и аккаунта.
+          </p>
+        </article>
+        <article class="card">
+          <div class="num">02</div>
+          <h3>Научите своим правилам</h3>
+          <p>
+            Ходы чата и учительские пары становятся локальными эрами. Реплика
+            становится точнее лично у вас — на вашем устройстве.
+          </p>
+        </article>
+        <article class="card">
+          <div class="num">03</div>
+          <h3>Делитесь только дельтой</h3>
+          <p>
+            Сетевой вклад выключен по умолчанию и включается только явным
+            согласием. Наружу уходит обученная дельта, а не переписка.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <section id="how">
+      <div class="eyebrow">Как работает</div>
+      <h2>Одна команда до первого полезного ответа.</h2>
+      <p class="sub">
+        Нужен Rust 1.88+. Первый запуск собирает проект; дальше — секунды.
+        Данные по умолчанию лежат в <code>~/.local/share/dinet</code> с правами 700.
+      </p>
+      <div class="steps">
+        <ol class="steps-list">
+          <li>
+            <span class="num">1</span>
+            <div>
+              <h3>Запустите</h3>
+              <p>Скрипт соберёт webchat, создаст каталог памяти и откроет localhost.</p>
+            </div>
+          </li>
+          <li>
+            <span class="num">2</span>
+            <div>
+              <h3>Нажмите «Попробовать демо»</h3>
+              <p>Три sample-документа загрузятся в память. Или добавьте свой файл.</p>
+            </div>
+          </li>
+          <li>
+            <span class="num">3</span>
+            <div>
+              <h3>Спросите</h3>
+              <p>Ответ опирается на ваши документы. TTFUA считается локально и никуда не уходит.</p>
+            </div>
+          </li>
+        </ol>
+        <div class="terminal" id="start">
+          <div class="term-head">
+            <span>терминал</span>
+            <button type="button" id="copy">Скопировать</button>
+          </div>
+          <pre><code id="cmd">git clone https://github.com/podbotreg-pixel/deai.git
+cd deai
+./quickstart.sh</code></pre>
+          <div class="term-note">
+            Откроется <code>http://localhost:8080</code>. Остановка — Ctrl+C,
+            данные остаются на диске.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="honest">
+      <div class="eyebrow">Без магии</div>
+      <h2>Что мы не обещаем.</h2>
+      <p class="sub">
+        Честные ограничения — часть продукта. Если пункт не готов, мы говорим об
+        этом прямо, а не прячем в сносках.
+      </p>
+      <div class="honest">
+        <article class="card">
+          <span class="tag">не ChatGPT</span>
+          <h3>Не «всё обо всём»</h3>
+          <p>
+            На старте DI-NET силён в личных документах, заметках и офлайне,
+            а не в общих знаниях о мире.
+          </p>
+        </article>
+        <article class="card">
+          <span class="tag">DP в разработке</span>
+          <h3>Не production-DP</h3>
+          <p>
+            Клиппинг, шум и бюджет уже есть, но при σ=0.002 ε одного релиза
+            ≈ 9.7e3. Мы не называем это сильной дифференциальной приватностью.
+          </p>
+        </article>
+        <article class="card">
+          <span class="tag">сеть опциональна</span>
+          <h3>Не обязательная сеть</h3>
+          <p>
+            Чат, память и локальные эры работают без сети. Сетевой вклад —
+            только по явному согласию и никогда по умолчанию.
+          </p>
+        </article>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <span>DI-NET · AGPL-3.0 · протокол Apache-2.0 · без рекламы и трекеров</span>
+    <nav aria-label="Документация">
+      <a href="https://github.com/podbotreg-pixel/deai/blob/master/docs/ROADMAP.md">Roadmap</a>
+      <a href="https://github.com/podbotreg-pixel/deai/blob/master/docs/ARCHITECTURE.md">Архитектура</a>
+      <a href="https://github.com/podbotreg-pixel/deai">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var btn = document.getElementById('copy');
+  var cmd = document.getElementById('cmd');
+  if (!btn || !cmd) return;
+  function done() {
+    btn.textContent = 'Скопировано';
+    setTimeout(function () { btn.textContent = 'Скопировать'; }, 1500);
+  }
+  function fallback() {
+    var range = document.createRange();
+    range.selectNodeContents(cmd);
+    var sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    try { document.execCommand('copy'); done(); } catch (e) {}
+    sel.removeAllRanges();
+  }
+  btn.addEventListener('click', function () {
+    var text = cmd.textContent.trim();
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  });
+})();
+</script>
+</body>
+</html>

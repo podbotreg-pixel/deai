@@ -37,9 +37,14 @@
 считается локально и никуда не уходит. Флаги: `--port N`, `--dir PATH`,
 `--no-open`, `--release`, `--model PATH.gguf` (свободные ответы llama.cpp).
 
+Лендинг с тем же оффером — `site/index.html`; локальный просмотр:
+`python3 -m http.server 8081 --directory site` → http://localhost:8081.
+
 ## Структура репозитория
 
 ```
+site/                 лендинг «приватный второй мозг»: один самодостаточный
+                      index.html без сборки и внешних запросов
 docs/                 архитектура, протокол, устойчивость, дорожная карта
 crates/
   dinet-crypto/       SHA-256, DID, Merkle, CRC-32, ed25519-dalek подписи, X25519-маски
