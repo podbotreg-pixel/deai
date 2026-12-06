@@ -99,6 +99,9 @@ cargo run -p dinet-client --bin webchat -- ./dinet-web-mem --port 8080
                              # (реплика переживает рестарт: ./dinet-web-mem.roi)
                              # «Добавить документ»: локальный .txt/.md → RAG-память
                              # (фрагменты ≤900 символов); «Что на устройстве» — счётчики и байты файлов
+                             # «Попробовать демо»: 3 sample-документа → вопрос →
+                             # ответ из памяти; TTFUA (от открытия страницы)
+                             # считается локально и никуда не уходит
 # НАСТОЛЬНЫЙ Qt-КЛИЕНТ (правило GUI: Linux/Windows — Qt, Android — Compose):
 cargo build -p dinet-desktop
 python3 desktop/qt_chat.py

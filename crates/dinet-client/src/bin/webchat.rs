@@ -54,6 +54,10 @@
 //! - GET  /api/history — вся история ходов;
 //! - POST /api/ask     — поиск по памяти (RAG);
 //! - POST /api/forget  — удаление факта по id;
+//! - POST /api/doc     — импорт локального документа (сырой UTF-8);
+//! - POST /api/demo    — sample-набор «второго мозга» (3 документа);
+//! - POST /api/metric  — TTFUA в мс (локальная метрика, не уходит в сеть);
+//! - GET  /api/device  — что осталось на устройстве;
 //! - GET  /api/stats   — счётчики чата и роёв.
 //!
 //! Каждые `--every` учительских пар клиент проводит ЛОКАЛЬНУЮ эру роя:
@@ -326,6 +330,10 @@ struct ChatState {
     /// --net: эры роя идут СЕТЕВОГО моста (мой узел = один процессор эр);
     /// inline-эры (teach/фон) отключены — материал копится для сетевой эры.
     net_on: bool,
+    /// TTFUA (time to first useful answer) последнего демо, мс; 0 = ещё не
+    /// измерялся. Считает браузер локально и присылает сюда для показа в
+    /// «что на устройстве»; никуда не уходит и не персистится.
+    ttfua_ms: AtomicU64,
     /// сетевых эр клиент участвовал/провёл (для /api/stats).
     #[cfg(feature = "p2p")]
     net_eras: AtomicU64,
@@ -1509,6 +1517,37 @@ fn origin_is_local(origin: Option<&str>) -> bool {
     }
 }
 
+/// Демо-набор «второго мозга»: три коротких sample-документа, которые
+/// загружаются одной кнопкой. Маркер — уникальная фраза ВНУТРИ документа:
+/// по нему повторная загрузка не дублирует уже добавленные фрагменты.
+/// Тексты вшиты в бинарник — демо не ходит в сеть ни за чем.
+const DEMO_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "Кодовое имя прототипа — «Полярная сова»",
+        "Заметки о запуске",
+        "# Заметки о запуске «Полярной совы»\n\n\
+         Кодовое имя прототипа — «Полярная сова». Публичный запуск назначен на 14 марта.\n\
+         Ответственная за релиз — Ника; бюджет пилота — 3 млн рублей.\n\
+         Главный риск — onboarding дольше пяти минут.\n",
+    ),
+    (
+        "Хлеб на закваске «Мянни»",
+        "Рецепт хлеба",
+        "# Хлеб на закваске «Мянни»\n\n\
+         На одну буханку: 500 г муки, 350 мл воды, 12 г соли, 4 г дрожжей.\n\
+         Тесто подходит 40 минут при 24 °C, печь 45 минут при 230 °C.\n\
+         Секрет корки — пар в первые 10 минут.\n",
+    ),
+    (
+        "Отель «Мянни», бронь на имя Алексея",
+        "Поездка в Тарту",
+        "# Поездка в Тарту\n\n\
+         Даты: 7–9 февраля. Поезд из Риги в 07:40, обратно в 18:10.\n\
+         Отель «Мянни», бронь на имя Алексея. Встреча с командой в 14:00 в офисе на Рийа 5.\n\
+         Взять с собой паспорт и переходник Type-C.\n",
+    ),
+];
+
 fn handle(
     st: &ChatState,
     method: &str,
@@ -1675,6 +1714,62 @@ fn handle(
             drop(g);
             respond(out, "200 OK", "text/plain", if ok { "забыто" } else { "нет такого id" });
         }
+        // TTFUA: браузер измеряет локально время от открытия страницы до
+        // первого ответа, опёршегося на документы, и присылает мс сюда.
+        // Метрика НЕ уходит в сеть и не персистится — только для экрана.
+        ("POST", "/api/metric") => {
+            let ms: u64 = body.trim().parse().unwrap_or(0);
+            if !(1..=600_000).contains(&ms) {
+                respond(
+                    out,
+                    "400 Bad Request",
+                    "text/plain",
+                    "нужно целое число мс (1..600000)",
+                );
+                return;
+            }
+            st.ttfua_ms.store(ms, Ordering::Relaxed);
+            respond(
+                out,
+                "200 OK",
+                "text/plain",
+                &format!("TTFUA: {:.2} с (локально)", ms as f64 / 1000.0),
+            );
+        }
+        // Демо-набор «второго мозга»: три sample-документа одной кнопкой.
+        // Дедуп по маркеру: повторное нажатие не плодит копии. Всё локально.
+        ("POST", "/api/demo") => {
+            let mut g = st.session.lock().expect("session lock");
+            let mut added_docs = 0usize;
+            let mut added_chunks = 0usize;
+            let mut skipped = 0usize;
+            for (marker, _title, text) in DEMO_DOCS {
+                if g.memory_contains(marker) {
+                    skipped += 1;
+                    continue;
+                }
+                match g.remember_document(text, now_ts()) {
+                    Ok(ids) => {
+                        added_docs += 1;
+                        added_chunks += ids.len();
+                    }
+                    Err(e) => {
+                        respond(
+                            out,
+                            "500 Internal Server Error",
+                            "text/plain",
+                            &format!("демо: {e}"),
+                        );
+                        return;
+                    }
+                }
+            }
+            let msg = format!(
+                "демо-набор: добавлено документов {added_docs} \
+                 (фрагментов {added_chunks}), уже было {skipped}"
+            );
+            respond(out, "200 OK", "text/plain", &msg);
+        }
         // Импорт ЛОКАЛЬНОГО документа в «второй мозг»: тело — сырой UTF-8
         // (не percent: документы длинные), только localhost/Origin прошли
         // выше. Текст режется на фрагменты и остаётся в памяти устройства.
@@ -1729,6 +1824,15 @@ fn handle(
                 (false, true) => "эры роя (--net); инфосфера выключена",
                 (true, true) => "инфосфера + эры роя (--p2p --net)",
             };
+            let ttfua_ms = st.ttfua_ms.load(Ordering::Relaxed);
+            let ttfua = if ttfua_ms == 0 {
+                "TTFUA: ещё не измерялся".to_string()
+            } else {
+                format!(
+                    "TTFUA: {:.2} с до первого ответа по документам (локально)",
+                    ttfua_ms as f64 / 1000.0
+                )
+            };
             let text = format!(
                 "всё локально: чат, документы и память не уходят в сеть\n\
                  память: {mem} фрагментов ({mem_bytes} Б на диске)\n\
@@ -1737,6 +1841,7 @@ fn handle(
                  файлы: память {mem_bytes} Б, рой {roi_bytes} Б, \
                  инфосфера {info_bytes} Б, LoRA {lora_bytes} Б\n\
                  сеть: {net}\n\
+                 {ttfua}\n\
                  удаление: кнопка id в поиске памяти или /api/forget"
             );
             respond(out, "200 OK", "text/plain", &text);
@@ -1982,6 +2087,7 @@ fn main() {
         lora_count: AtomicU64::new(0),
         p2p_on,
         net_on,
+        ttfua_ms: AtomicU64::new(0),
         #[cfg(feature = "p2p")]
         net_eras: AtomicU64::new(0),
     });
@@ -2128,6 +2234,7 @@ h1{font-size:1.2rem;color:#7fd}#log{min-height:300px;border:1px solid #333;backg
 .mem{color:#9bd4ff;margin-top:.4rem}small{color:#777}
 .note{color:#8a8;font-size:.85rem;margin:-.3rem 0 1rem}
 #dev{white-space:pre-wrap;color:#9bd4ff;font-size:.85rem;margin-top:.5rem}
+#ttfua{color:#8a8;font-size:.85rem;margin-top:.4rem}
 </style></head><body>
 <h1>DI-NET — децентрализованная нейросеть (всё локально)</h1>
 <div class="note">Документы, чат и память остаются на устройстве. Сеть — только явными флагами.</div>
@@ -2148,8 +2255,11 @@ h1{font-size:1.2rem;color:#7fd}#log{min-height:300px;border:1px solid #333;backg
 <div class="line">
 <input id="doc" type="file" accept=".txt,.md,.csv,.log,text/plain" class="form-control">
 <button class="btn btn-default" onclick="importDoc()">Добавить документ</button>
+<button class="btn btn-default" id="demoBtn" onclick="demo()">Попробовать демо</button>
 <button class="btn btn-default" onclick="device()">Что на устройстве</button>
 </div>
+<div class="note">Демо: 3 sample-документа → вопрос → первый ответ по ним. TTFUA считается локально и никуда не отправляется.</div>
+<div id="ttfua">TTFUA: ещё не измерялся (локально)</div>
 <div id="mem"></div>
 <div id="dev"></div>
 <div id="st">…</div>
@@ -2157,24 +2267,54 @@ h1{font-size:1.2rem;color:#7fd}#log{min-height:300px;border:1px solid #333;backg
 function add(html,who){var d=document.getElementById('log');var m=document.createElement('div');
 m.className='msg '+(who||'a');m.innerHTML=html;d.appendChild(m);d.scrollTop=d.scrollHeight;}
 function post(url,body){return fetch(url,{method:'POST',body:body});}
-function send(){var v=document.getElementById('msg').value;if(!v)return;
-add(v.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'u');
-document.getElementById('msg').value='';
-fetch('/api/turn',{method:'POST',body:encodeURIComponent(v)}).then(function(r){
+var ttfua0=performance.now(),ttfuaReported=false;
+function stripTail(s){return s.replace(/\nконтекст[\s\S]*$/,'');}
+function streamTurn(v,done){
 var log=document.getElementById('log');var d=document.createElement('div');
 d.className='msg a';d.textContent='…';log.appendChild(d);log.scrollTop=log.scrollHeight;
-var reader=r.body.getReader(),dec=new TextDecoder(),buf='';
+fetch('/api/turn',{method:'POST',body:encodeURIComponent(v)}).then(function(r){
+var reader=r.body.getReader(),dec=new TextDecoder(),buf='',ctx=-1;
 function pump(){return reader.read().then(function(ch){
 if(ch.done){finish();return;}
 buf+=dec.decode(ch.value,{stream:true});
-var i=buf.indexOf('\nконтекст:');if(i>=0)buf=buf.slice(0,i);
-if(buf)d.textContent=buf;
-log.scrollTop=log.scrollHeight;
+var m=buf.match(/\nконтекст:\s*(\d+)\s*$/);if(m)ctx=parseInt(m[1]);
+d.textContent=stripTail(buf)||'…';log.scrollTop=log.scrollHeight;
 return pump();});}
 function finish(){
-var i=buf.indexOf('\nконтекст:');if(i>=0)buf=buf.slice(0,i);
-d.textContent=buf||'—';log.scrollTop=log.scrollHeight;stats();}
+var m=buf.match(/\nконтекст:\s*(\d+)\s*$/);
+if(m){ctx=parseInt(m[1]);buf=buf.slice(0,m.index);}
+d.textContent=buf||'—';log.scrollTop=log.scrollHeight;
+if(done)done(ctx);stats();}
 pump();});}
+function send(){var v=document.getElementById('msg').value;if(!v)return;
+add(v.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'u');
+document.getElementById('msg').value='';
+streamTurn(v,maybeTtfua);}
+function maybeTtfua(ctx){
+if(ttfuaReported||ctx<=0)return;
+ttfuaReported=true;
+var ms=Math.round(performance.now()-ttfua0);
+fetch('/api/metric',{method:'POST',body:String(ms)}).then(r=>r.text()).then(function(t){
+document.getElementById('ttfua').textContent=t+' — от открытия страницы до первого ответа по вашим документам';
+device();});}
+function demo(){
+var btn=document.getElementById('demoBtn');if(btn)btn.disabled=true;
+post('/api/demo','').then(r=>r.text()).then(function(t){
+add(t.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'a');
+stats();device();
+var q='Что такое «Полярная сова» и когда публичный запуск?';
+add(q.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'u');
+/* демо отвечает ЧИСТЫМ RAG-поиском: ход не пишется в память, поэтому
+   повторное нажатие не подмешивает прошлый вопрос в контекст. */
+post('/api/ask',encodeURIComponent(q)).then(r=>r.text()).then(function(hits){
+var found=null;
+hits.trim().split('\n').forEach(function(x){var f=x.split('|');
+if(f.length>=3&&!found&&decodeURIComponent(f[2]).indexOf('Полярная сова')>=0)
+found=decodeURIComponent(f[2]);});
+if(found){add('Нашёл в ваших документах: '+found.replace(/&/g,'&amp;').replace(/</g,'&lt;'),'a');
+maybeTtfua(1);}
+else add('демо: документы не нашлись — проверьте «Что на устройстве»','a');
+if(btn)btn.disabled=false;});});}
 function teach(){var p=document.getElementById('tc').value,a=document.getElementById('ta').value;
 if(!p||!a)return;post('/api/teach','p='+encodeURIComponent(p)+'&a='+encodeURIComponent(a))
 .then(r=>r.text()).then(t=>{add(t,'a');stats();
@@ -2450,6 +2590,49 @@ mod tests {
         ));
         let t2 = web_topic(&info, 1, None).expect("два опыта → свежий первый");
         assert!(t2.contains("fermentation"), "новый опыт не взяли: {t2}");
+    }
+
+    /// Демо-набор: маркеры уникальны и входят в свои тексты, а демо-вопрос
+    /// действительно находит документ про «Полярную сову» через RAG.
+    #[test]
+    fn demo_docs_are_unique_and_searchable() {
+        assert_eq!(DEMO_DOCS.len(), 3);
+        for (i, (marker, title, text)) in DEMO_DOCS.iter().enumerate() {
+            assert!(!marker.trim().is_empty(), "пустой маркер {i}");
+            assert!(!title.trim().is_empty(), "пустой заголовок {i}");
+            assert!(text.contains(marker), "маркер {i} не входит в свой текст");
+            for (j, (other, _, other_text)) in DEMO_DOCS.iter().enumerate() {
+                if i != j {
+                    assert_ne!(marker, other, "маркеры {i} и {j} совпали");
+                    assert!(
+                        !other_text.contains(marker),
+                        "маркер {i} встречается в чужом документе {j}"
+                    );
+                }
+            }
+        }
+        // тот же RAG, что у /api/ask: демо-вопрос обязан найти первый документ
+        let dir = std::env::temp_dir().join(format!("dinet-web-demo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = KvStore::open(&dir.join("mem.dlog")).unwrap();
+        for (_, _, text) in DEMO_DOCS {
+            for chunk in dinet_memory::rag::chunk_text(text, dinet_memory::rag::DOC_CHUNK_CHARS) {
+                dinet_memory::rag::store_doc(&mut store, &chunk, 1).unwrap();
+            }
+        }
+        let hits = dinet_memory::rag::search_store(
+            &store,
+            "Что такое «Полярная сова» и когда публичный запуск?",
+            1,
+        );
+        assert!(!hits.is_empty(), "демо-вопрос ничего не нашёл");
+        assert!(
+            hits[0].0.text.contains("Полярная сова"),
+            "top1 не про сову: {}",
+            hits[0].0.text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

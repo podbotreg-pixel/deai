@@ -163,6 +163,18 @@ pub fn doc_count(store: &KvStore) -> usize {
     store.scan(P_DOC).len()
 }
 
+/// Есть ли в памяти фрагмент, содержащий `needle` (демо-наборы: повторная
+/// загрузка не должна дублировать документы). Линейный скан по памяти —
+/// вызывается только по явной команде пользователя, не на каждом ходе.
+#[must_use]
+pub fn contains_text(store: &KvStore, needle: &str) -> bool {
+    store
+        .scan(P_DOC)
+        .into_iter()
+        .filter_map(|key| read_doc(store, &key))
+        .any(|doc| doc.text.contains(needle))
+}
+
 /// Поиск top-k по cosine над переданным хранилищем.
 pub fn search_store(store: &KvStore, query: &str, k: usize) -> Vec<(Doc, f32)> {
     if k == 0 {
@@ -290,6 +302,19 @@ mod tests {
         let two = format!("{}\n\n{}", "а".repeat(80), "б".repeat(80));
         let chunks = chunk_text(&two, 100);
         assert_eq!(chunks, vec!["а".repeat(80), "б".repeat(80)]);
+    }
+
+    #[test]
+    fn contains_text_finds_and_forgets() {
+        let dir = tmpdir("contains");
+        let path = dir.join("mem.dlog");
+        let mut store = KvStore::open(&path).unwrap();
+        let id = store_doc(&mut store, "кодовая фраза проекта — янтарный кит", 1).unwrap();
+        assert!(contains_text(&store, "янтарный кит"));
+        assert!(!contains_text(&store, "сапфировая сова"));
+        assert!(remove_doc(&mut store, id).unwrap());
+        assert!(!contains_text(&store, "янтарный кит"), "удалённый документ не находится");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use dinet_memory::kv::KvStore;
-use dinet_memory::rag::{doc_count, remove_doc, search_store, store_doc};
+use dinet_memory::rag::{contains_text, doc_count, remove_doc, search_store, store_doc};
 
 use crate::model::ChatModel;
 
@@ -243,6 +243,13 @@ impl ChatSession {
         doc_count(&self.store)
     }
 
+    /// Есть ли в памяти фрагмент, содержащий `needle` (дедуп демо-набора:
+    /// повторная загрузка sample-документов не плодит копии).
+    #[must_use]
+    pub fn memory_contains(&self, needle: &str) -> bool {
+        contains_text(&self.store, needle)
+    }
+
     /// Прямой RAG-запрос (для команд приложения).
     pub fn ask_memory(&self, query: &str, k: usize) -> Vec<(u64, String, f32)> {
         search_store(&self.store, query, k)
@@ -353,6 +360,9 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert!(top[0].1.contains("янтарный кит"), "top1: {}", top[0].1);
         assert!(top[0].2 > 0.0, "релевантность выше нуля: {}", top[0].2);
+        // дедуп демо-набора: уникальная фраза находится, чужой маркер — нет
+        assert!(s.memory_contains("янтарный кит"));
+        assert!(!s.memory_contains("сапфировая сова"));
 
         // RAG-контекст хода видит импортированный фрагмент
         let mut spy = SpyModel::new();
