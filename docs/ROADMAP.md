@@ -1239,9 +1239,21 @@ Deep-link'и с двумя query-параметрами требуют кавы�
       Тесты: `demo_docs_are_unique_and_searchable`,
       `contains_text_finds_and_forgets` (17 в dinet-memory,
       10 в dinet-chat, 13 в webchat).
-- [ ] One-command installer + готовый лёгкий пресет.
-- [ ] Onboarding ≤ 5 минут; экран «что осталось на устройстве»
-      (в webchat уже есть `/api/device` и панель; для Qt/Android — в работе).
+- [x] One-command installer + готовый лёгкий пресет (2026-12-06, v0):
+      `quickstart.sh` собирает webchat и запускает его одной командой,
+      открывает браузер, создаёт каталог памяти с правами 700, слушает
+      только 127.0.0.1; флаги `--port/--dir/--no-open/--release/--model`
+      (GGUF → сборка с llama). «Лёгкий пресет» — toy-реплика роя без
+      модели; первый экран — «Попробовать демо» (3 sample-документа →
+      ответ из памяти). Живьём: `./quickstart.sh --no-open --port 18081
+      --dir /tmp/…` → каталог 700, listen 127.0.0.1:18081, демо добавило
+      3 документа, `/api/ask` вернул «Полярную сову». Установка в PATH,
+      пакеты и автоскачивание модели — v2.
+- [ ] Onboarding ≤ 5 минут на внешнем пользователе; экран «что осталось
+      на устройстве» — [x] webchat (`/api/device`) и Android, Qt — в работе.
+      Частично: `quickstart.sh` + демо дают путь «одна команда → польза»
+      (TTFUA 0.13 с на пустой памяти), но замер на 5 внешних людях
+      ещё не сделан — это следующий шаг после 20 design partners.
 - [ ] 20 design partners; 10 интервью; 5 внешних узлов.
 - [ ] Публичный eval baseline + model card v0.
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
