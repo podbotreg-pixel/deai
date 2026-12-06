@@ -26,8 +26,9 @@
 //!
 //! ## Экспорты (`Java_dev_dinet_app_Core_*`)
 //! `open(dir): Bool` · `turn(prompt): String` ·
-//! `teach(prompt, answer): String` · `stats(): String` ·
-//! `tick(): String` · `peer(addr): Bool` · `peers(): String` ·
+//! `teach(prompt, answer): String` · `rememberDoc(text): String` ·
+//! `stats(): String` · `deviceStats(): String` · `tick(): String` ·
+//! `peer(addr): Bool` · `peers(): String` ·
 //! `net(): String` · `netConsent(): Bool` · `setNetConsent(on): Bool` ·
 //! `probe(): String` (волна состава без эр) · `swarmStats(): String`
 //! (экран «Рой»).
@@ -256,10 +257,41 @@ pub extern "C" fn Java_dev_dinet_app_Core_teach(
     unsafe { write_string(env, &note) }
 }
 
+/// Импорт ЛОКАЛЬНОГО документа в RAG-память телефона. Текст приходит
+/// Java-строкой (MUTF-8 ≈ UTF-8 для BMP); сырой документ не уходит в сеть.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_rememberDoc(
+    env: Env,
+    _class: *mut c_void,
+    jtext: *mut c_void,
+) -> *mut c_void {
+    let note = safe(env, "rememberDoc", String::new(), || {
+        let text = unsafe { read_string(env, jtext) };
+        if text.trim().is_empty() {
+            return Err("пустой документ".into());
+        }
+        core(|c| c.remember_document(&text), "rememberDoc")
+    });
+    unsafe { write_string(env, &note) }
+}
+
 #[no_mangle]
 pub extern "C" fn Java_dev_dinet_app_Core_stats(env: Env, _class: *mut c_void) -> *mut c_void {
     let stats = safe(env, "stats", String::new(), || core(|c| Ok(c.stats()), "stats"));
     unsafe { write_string(env, &stats) }
+}
+
+/// «Что осталось на устройстве» (экран «Рой»): счётчики и байты локальных
+/// файлов + состояние согласия на сетевой вклад.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_deviceStats(
+    env: Env,
+    _class: *mut c_void,
+) -> *mut c_void {
+    let text = safe(env, "deviceStats", String::new(), || {
+        core(|c| Ok(c.device_stats()), "deviceStats")
+    });
+    unsafe { write_string(env, &text) }
 }
 
 /// Фоновый вклад (WorkManager, шаг 2): эра роя по новому материалу.

@@ -4,7 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -48,6 +51,7 @@ data class Msg(val who: String, val text: String)
  * Скриптовое управление (adb, без клавиатуры — для живых проверок):
  *   am start -a android.intent.action.VIEW -d "dinet://cmd/turn?text=…"  dev.dinet.app
  *   am start -a android.intent.action.VIEW -d "dinet://cmd/teach?p=…&a=…" dev.dinet.app
+ *   am start -a android.intent.action.VIEW -d "dinet://cmd/doc?text=…"   dev.dinet.app
  */
 class MainActivity : ComponentActivity() {
     /** Один фоновый исполнитель под ВСЕ JNI-вызовы (UI не ждёт Rust). */
@@ -59,6 +63,8 @@ class MainActivity : ComponentActivity() {
     /** Вкладка: 0 — чат, 1 — рой (статистика). */
     val tab = mutableStateOf(0)
     val swarm = mutableStateOf("рой: …")
+    /** «Что осталось на устройстве» — экран «Рой» (байты, память, согласие). */
+    val device = mutableStateOf("на устройстве: …")
     /** Экран «Сеть»: адреса и ручные вклады. */
     val peerInput = mutableStateOf("")
     val peers = mutableStateOf<List<String>>(emptyList())
@@ -211,6 +217,8 @@ class MainActivity : ComponentActivity() {
                 uri.getQueryParameter("p").orEmpty(),
                 uri.getQueryParameter("a").orEmpty(),
             )
+            // импорт текста без файлового picker — живые проверки
+            "doc" -> importText(uri.getQueryParameter("text").orEmpty())
         }
     }
 
@@ -262,10 +270,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /// Открыть вклад (0 — чат, 1 — рой); «Рой» сразу показывает статистику.
+    /// Прочитать выбранный файл как UTF-8 (лимит 1 МБ — как в webchat).
+    /// Файл читается один раз и сразу режется в память; URI не храним.
+    private fun readDocument(uri: Uri): String {
+        val max = 1_048_576
+        val bytes = contentResolver.openInputStream(uri)?.use { ins ->
+            val buf = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            while (true) {
+                val n = ins.read(chunk)
+                if (n < 0) break
+                if (buf.size() + n > max) {
+                    throw IllegalArgumentException("документ больше 1 МБ")
+                }
+                buf.write(chunk, 0, n)
+            }
+            buf.toByteArray()
+        } ?: throw IllegalArgumentException("файл не открылся")
+        return bytes.toString(Charsets.UTF_8)
+    }
+
+    /// Импорт ЛОКАЛЬНОГО документа (файловый picker) в RAG-память телефона:
+    /// текст режется на фрагменты, остаётся на устройстве, сеть не включается.
+    fun importDocument(uri: Uri) {
+        bg {
+            val note = try {
+                Core.rememberDoc(readDocument(uri))
+            } catch (e: Throwable) {
+                "ошибка: ${e.message}"
+            }
+            push(Msg("система", "документ: $note"))
+            refreshStats()
+            loadDevice()
+        }
+    }
+
+    /// Импорт текста из deep-link `dinet://cmd/doc?text=…` (живые проверки).
+    fun importText(text: String) {
+        if (text.trim().isEmpty()) return
+        bg {
+            val note = try {
+                Core.rememberDoc(text)
+            } catch (e: Throwable) {
+                "ошибка: ${e.message}"
+            }
+            push(Msg("система", "документ: $note"))
+            refreshStats()
+            loadDevice()
+        }
+    }
+
+    /// «Что осталось на устройстве» (экран «Рой»): счётчики памяти/чата,
+    /// байты локальных файлов и состояние согласия на сетевой вклад.
+    fun loadDevice() {
+        bg {
+            val s = try {
+                Core.deviceStats()
+            } catch (e: Throwable) {
+                "ошибка: ${e.message}"
+            }
+            runOnUiThread { device.value = s }
+        }
+    }
+
+    /// Открыть вклад (0 — чат, 1 — рой); «Рой» сразу показывает статистику
+    /// и «что осталось на устройстве».
     fun openTab(which: Int) {
         tab.value = which
-        if (which == 1) loadSwarm()
+        if (which == 1) {
+            loadSwarm()
+            loadDevice()
+        }
         if (which == 2) {
             loadPeers()
             loadConsent()
@@ -407,12 +482,17 @@ fun DinetApp(activity: MainActivity) {
     val msgs by activity.msgs
     val stats by activity.stats
     val swarm by activity.swarm
+    val device by activity.device
     val tab by activity.tab
     var peerInput by activity.peerInput
     val peers by activity.peers
     val netStatus by activity.netStatus
     val netConsent by activity.netConsent
     val list = rememberLazyListState()
+    // Файловый picker: текст читается один раз в память, URI не хранится.
+    val docPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri -> if (uri != null) activity.importDocument(uri) }
     // лента чата всегда показывает ПОСЛЕДНИЙ ход (иначе после десятков
     // сообщений экран застывает на первом и ответ не виден)
     LaunchedEffect(msgs.size) {
@@ -448,6 +528,17 @@ fun DinetApp(activity: MainActivity) {
                         }
                     }
                 }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(onClick = {
+                        docPicker.launch(
+                            arrayOf("text/*", "application/json", "application/octet-stream"),
+                        )
+                    }) { Text("Добавить документ") }
+                    Text("до 1 МБ, останется на телефоне", fontSize = 11.sp)
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = input,
@@ -464,8 +555,10 @@ fun DinetApp(activity: MainActivity) {
                     fontSize = 13.sp,
                     modifier = Modifier.weight(1f).padding(vertical = 8.dp),
                 )
+                Text(device, fontSize = 12.sp)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { activity.probe() }) { Text("Обновить состав") }
+                    Button(onClick = { activity.loadDevice() }) { Text("Что на устройстве") }
                 }
             } else {
                 Text("Сеть: пиры и ручной вклад", fontSize = 15.sp)

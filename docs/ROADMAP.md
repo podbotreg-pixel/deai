@@ -140,6 +140,22 @@
       `document_import_is_chunked_searchable_and_persists`. Живьём:
       sample-документ → ответ «добавлено фрагментов: N» → поиск
       «янтарный кит» находит фрагмент → рестарт сохраняет память.
+- [x] Android: тот же «второй мозг» в Compose (2026-12-06):
+      `PhoneCore::remember_document` / `device_stats`, JNI
+      `rememberDoc` / `deviceStats`, Kotlin `Core.rememberDoc` /
+      `deviceStats`. Вкладка «Чат»: кнопка «Добавить документ» (SAF
+      `OpenDocument`, UTF-8, лимит 1 МБ — как в webchat) и debug
+      deep-link `dinet://cmd/doc?text=…`; вкладка «Рой»: панель «Что
+      на устройстве» (фрагменты/ходы/пары, байты файлов памяти, роя
+      и реестра сети, фактическое согласие). Документ режется тем же
+      `chunk_text`; ход находит фрагмент через RAG, сеть при импорте
+      не включается. Живьём (эмулятор dinet35): deep-link →
+      «добавлен 1 фрагмент (id 1)», ответ цитирует «янтарный кит»;
+      файловый picker → фрагмент id 4; после force-stop и рестарта
+      память жива (ответ про «сапфировую сову»), панель показывает
+      6 фрагментов и «сетевой вклад: выключен (по умолчанию)».
+      Тесты: `remember_document_chunks_and_persists`,
+      `device_stats_reports_local_state` (19 в крейте).
 - [x] Чат-UI (Qt) поверх `ChatSession`, экспорт, миграция — M0/M4 GUI:
      `desktop/qt_chat.py` (PyQt6) + `crates/dinet-desktop` (C-ABI мост
      `libdinet_desktop.so` к тому же `PhoneCore`, что и у телефона).

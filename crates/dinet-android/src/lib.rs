@@ -228,6 +228,56 @@ impl PhoneCore {
         Ok(note)
     }
 
+    /// Импортировать ЛОКАЛЬНЫЙ документ в RAG-память телефона: текст режется
+    /// на фрагменты ≤ `DOC_CHUNK_CHARS` (абзац → строка → слово), каждый
+    /// фрагмент ищется через `/api/ask`-эквивалент и попадает в контекст
+    /// хода. Сырой документ никуда не уходит; сеть от этого не включается.
+    pub fn remember_document(&mut self, text: &str) -> Result<String, String> {
+        let ids = self
+            .session
+            .remember_document(text, now_ts())
+            .map_err(|e| format!("память: {e}"))?;
+        if ids.is_empty() {
+            return Err("документ пуст".into());
+        }
+        Ok(if ids.len() == 1 {
+            format!("добавлен 1 фрагмент (id {})", ids[0])
+        } else {
+            format!(
+                "добавлено фрагментов: {} (id {}..{})",
+                ids.len(),
+                ids[0],
+                ids[ids.len() - 1]
+            )
+        })
+    }
+
+    /// «Что осталось на устройстве»: счётчики и байты ЛОКАЛЬНЫХ файлов
+    /// (память/чат, рой-KV, реестр сетевого вклада) + фактическое согласие.
+    /// Сырые документы и переписка в сеть не уходят — это видно здесь.
+    pub fn device_stats(&self) -> String {
+        let bytes = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mem = bytes(&self.base);
+        let roi = bytes(&self.base.with_extension("рой"));
+        let reg = bytes(&self.base.with_extension("net-reg"));
+        let consent = match self.kv.get(P_CONSENT_NET) {
+            Some(b) if b == b"1" => "включён (явное согласие)",
+            Some(_) => "выключен (пользователем)",
+            None => "выключен (по умолчанию)",
+        };
+        format!(
+            "на устройстве: память/чат {mem} Б, рой {roi} Б, реестр сети {reg} Б\n\
+             чат: {} ходов, {} обучающих пар, {} фрагментов памяти\n\
+             эры: {}, чек-пойнты: {}\n\
+             сетевой вклад: {consent}; документы и переписка остаются локально",
+            self.session.turns().len(),
+            self.session.pairs().len(),
+            self.session.memory_count(),
+            self.eras,
+            self.cps,
+        )
+    }
+
     /// Валидные учительские пары микроязыка. `ChatSession::turn` сам пишет
     /// пары диалогов (опыт чата), но в эру идёт только проверенный
     /// материал: фильтр — тот же `pair_to_sample`, что и в рое; он же
@@ -759,6 +809,65 @@ mod tests {
         assert!(core.stats().contains("модель: toy-v0"));
         core.teach("ай ви ди би", "ви").unwrap();
         assert!(core.stats().contains("пары: 1"), "{}", core.stats());
+    }
+
+    /// «Второй мозг» на телефоне: локальный документ режется на фрагменты,
+    /// попадает в RAG-память, переживает рестарт и находится запросом.
+    /// Сеть при импорте не включается (согласие по-прежнему выключено).
+    #[test]
+    fn remember_document_chunks_and_persists() {
+        let dir = tmp("doc");
+        let mut core = PhoneCore::open(&dir).unwrap();
+        // три абзаца, вместе > DOC_CHUNK_CHARS: нарезка даёт ≥ 2 фрагмента
+        let filler = "наполнитель ".repeat(40);
+        let doc = format!(
+            "# Заметки\n\nЯнтарный кит плавает в облаке. {filler}\n\n\
+             Второй абзац про локальный мозг. {filler}\n\n\
+             Третий абзац: всё остаётся на телефоне."
+        );
+        let note = core.remember_document(&doc).unwrap();
+        assert!(note.contains("фрагмент"), "note: {note}");
+        assert!(core.session.memory_count() >= 2, "фрагменты не легли в память");
+        assert!(!core.net_consent(), "импорт документа не включает сеть");
+        // RAG находит импортированный текст
+        let hits = core.session.ask_memory("янтарный кит", 1);
+        assert!(!hits.is_empty(), "документ не находится в памяти");
+        assert!(hits[0].1.contains("кит"), "hit: {:?}", hits[0]);
+        // пустой документ — честная ошибка, память не растёт
+        let before = core.session.memory_count();
+        assert!(core.remember_document("   \n\n  ").is_err());
+        assert_eq!(core.session.memory_count(), before);
+        // рестарт: память жива
+        drop(core);
+        let core = PhoneCore::open(&dir).unwrap();
+        assert!(core.session.memory_count() >= 2, "память не пережила рестарт");
+        assert!(
+            core.session.ask_memory("кит", 1)[0].1.contains("кит"),
+            "документ потерялся после рестарта"
+        );
+    }
+
+    /// «Что осталось на устройстве»: счётчики и байты локальных файлов,
+    /// согласие по умолчанию выключено; импорт растит память, но не сеть.
+    #[test]
+    fn device_stats_reports_local_state() {
+        let dir = tmp("device");
+        let mut core = PhoneCore::open(&dir).unwrap();
+        let s = core.device_stats();
+        assert!(s.contains("сетевой вклад: выключен (по умолчанию)"), "{s}");
+        assert!(s.contains("документы и переписка остаются локально"), "{s}");
+        assert!(s.contains("0 фрагментов памяти"), "{s}");
+        let bytes0 = std::fs::metadata(&dir).map(|m| m.len()).unwrap_or(0);
+        core.remember_document("документ про янтарного кита").unwrap();
+        let s = core.device_stats();
+        assert!(s.contains("1 фрагментов памяти"), "{s}");
+        let bytes1 = std::fs::metadata(&dir).map(|m| m.len()).unwrap_or(0);
+        assert!(bytes1 > bytes0, "файл памяти не вырос: {bytes0} → {bytes1}");
+        // согласие видно на экране «Рой»
+        core.set_net_consent(true).unwrap();
+        assert!(core.device_stats().contains("включён (явное согласие)"));
+        core.set_net_consent(false).unwrap();
+        assert!(core.device_stats().contains("выключен (пользователем)"));
     }
 
     /// Экран «Рой»: swarm_stats перечисляет адреса, последний состав,
