@@ -89,10 +89,11 @@ crates/
                       AT-SPI: Linux GUI (рукописный D-Bus, dbus.rs + atspi.rs);
                       LLM-политика CUA (DoD succ≥50% закрыт).
                       bin: agentd, cua-bench, phishing-train, browser-cua, cua-llm, gui-spi
-  dinet-android/      M3-ТЕЛЕФОН (std-only): то же ядро (ChatSession + рой) в
+  dinet-android/      M3-ТЕЛЕФОН: то же ядро (ChatSession + рой) в
                       cdylib `libdinet_phone.so`; JNI-мост рукописный — таблица
                       JNIEnv по спец-индексам, страж ABI (GetVersion 1.6 +
-                      self-roundtrip «ок»), экспорты open/turn/teach/tick/stats;
+                      self-roundtrip «ок»); опциональная фича `llama` —
+                      настоящий GGUF через llama.cpp (загрузка, ответ, статус);
                       локальные эры роя каждые 4 валидные пары, чек-пойнт
                       REVEAL → реплика чата; bg_tick — фоновая эра по новому
                       материалу (WorkManager-воркер TickWorker: батарея ≥70%,
@@ -161,6 +162,8 @@ cargo run -p dinet-memory --bin memdemo -- ./dinet-mem
 # M3-ТЕЛЕФОН: то же ядро на Android (Compose UI, без аккаунтов — сборка целиком локальная):
 crates/dinet-android/build-android.sh
                              # libdinet_phone.so (arm64-v8a + x86_64) → android/app/src/main/jniLibs;
+                             # по умолчанию с llama.cpp (GGUF); slim без C++:
+                             # DINET_ANDROID_FEATURES="" crates/dinet-android/build-android.sh
                              # требуется rustup target add aarch64-linux-android x86_64-linux-android
                              # и NDK в ~/Android/Sdk/ndk (линкеры clang с суффиксом API, minSdk 24)
 cd android && ./gradlew assembleDebug
@@ -173,8 +176,12 @@ cd android && ./gradlew assembleDebug
                              # (dial + волна состава, БЕЗ эр). «Добавить документ»
                              # на вкладке «Чат» — локальный файл ≤1 МБ (UTF-8)
                              # режется в RAG-память тем же chunk_text, что в
-                             # webchat; панель «Что на устройстве» на вкладке
-                             # «Рой» — фрагменты/ходы/байты файлов и согласие;
+                             # webchat; кнопка «Загрузить GGUF» копирует модель
+                             # в filesDir/models и грузит llama.cpp; путь и
+                             # модель переживают force-stop, «Выгрузить» —
+                             # возврат на toy-реплику; панель «Что на
+                             # устройстве» на вкладке «Рой» —
+                             # фрагменты/ходы/байты файлов и согласие;
                              # сеть при импорте не включается. ВСЕ JNI-вызовы — на
                              # фоновом исполнителе: UI-поток не блокируется.
                              # Кнопки «Учить» нет: пары — ходы чата и

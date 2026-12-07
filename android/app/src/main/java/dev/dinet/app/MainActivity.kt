@@ -3,6 +3,7 @@ package dev.dinet.app
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -71,6 +72,9 @@ class MainActivity : ComponentActivity() {
     val netStatus = mutableStateOf("")
     /** Явное согласие на сетевой вклад (по умолчанию false). */
     val netConsent = mutableStateOf(false)
+    /** GGUF-модель: статус и признак долгой операции (копирование/загрузка). */
+    val model = mutableStateOf("GGUF: …")
+    val modelBusy = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,6 +125,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 refreshStats()
+                refreshModel()
                 handleUri(intent?.data)
             }
         }
@@ -130,6 +135,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         // вернулись в форграунд после фона — счётчики могли уехать
         refreshStats()
+        if (opened) refreshModel()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -210,6 +216,16 @@ class MainActivity : ComponentActivity() {
                 }
                 return
             }
+            "model" -> {
+                // debug-проверка: загрузка GGUF по абсолютному пути
+                val path = uri.getQueryParameter("path").orEmpty()
+                if (path.isEmpty()) {
+                    push(Msg("система", "формат: dinet://cmd/model?path=/абсолютный/путь.gguf"))
+                } else {
+                    loadModelPath(path)
+                }
+                return
+            }
         }
         when (uri.pathSegments.firstOrNull()) {
             "turn" -> doTurn(uri.getQueryParameter("text").orEmpty())
@@ -237,6 +253,149 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Обновить статус GGUF (автозагрузка после open/force-stop видна здесь). */
+    fun refreshModel() {
+        bg {
+            val s = try {
+                Core.modelStatus()
+            } catch (e: Throwable) {
+                "GGUF: ${e.message}"
+            }
+            runOnUiThread { model.value = s }
+        }
+    }
+
+    /** Безопасное имя файла модели из SAF (кириллица → `_`, .gguf всегда). */
+    private fun modelFileName(uri: Uri): String {
+        var name: String? = null
+        try {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) {
+                    val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (i >= 0 && !c.isNull(i)) name = c.getString(i)
+                }
+            }
+        } catch (_: Throwable) {
+            // имя не критично: ниже дефолт
+        }
+        val safe = (name ?: "model.gguf")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trim('_', '.')
+            .take(80)
+            .ifEmpty { "model" }
+        return if (safe.endsWith(".gguf", ignoreCase = true)) safe else "$safe.gguf"
+    }
+
+    /** Скопировать SAF-поток в filesDir/models: модель должна быть файлом,
+     *  чтобы llama.cpp мог её mmap'ить. URI не сохраняем. */
+    private fun copyModel(uri: Uri, dst: File) {
+        val max = 4L * 1024 * 1024 * 1024
+        val freeBefore = dst.parentFile?.usableSpace ?: 0L
+        if (freeBefore < 256L * 1024 * 1024) {
+            throw IllegalArgumentException("мало свободного места под модель")
+        }
+        val tmp = File(dst.parentFile, dst.name + ".tmp")
+        var total = 0L
+        try {
+            val input = contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("файл не открылся")
+            input.use { ins ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(1 shl 20)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > max) {
+                            throw IllegalArgumentException("модель больше 4 ГиБ")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (total == 0L) throw IllegalArgumentException("пустой файл модели")
+            val free = dst.parentFile?.usableSpace ?: 0L
+            if (free < total + 64L * 1024 * 1024) {
+                throw IllegalArgumentException("мало свободного места под модель")
+            }
+            if (!tmp.renameTo(dst)) {
+                throw IllegalStateException("не удалось сохранить модель")
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    /** Импорт выбранного GGUF: копия в приложение → загрузка в llama.cpp. */
+    fun importModel(uri: Uri) {
+        if (modelBusy.value) return
+        modelBusy.value = true
+        model.value = "GGUF: копирую файл в приложение…"
+        bg {
+            val result = try {
+                val dir = File(filesDir, "models").apply { mkdirs() }
+                val dst = File(dir, modelFileName(uri))
+                copyModel(uri, dst)
+                runOnUiThread {
+                    model.value = "GGUF: загружаю ${dst.name} (${dst.length() / (1024 * 1024)} МиБ)…"
+                }
+                Core.loadModel(dst.absolutePath)
+            } catch (e: Throwable) {
+                "ошибка модели: ${e.message ?: e::class.java.simpleName}"
+            }
+            runOnUiThread {
+                model.value = result
+                modelBusy.value = false
+            }
+            refreshStats()
+        }
+    }
+
+    /** debug-путь: загрузить GGUF, уже лежащий на устройстве. */
+    fun loadModelPath(path: String) {
+        if (modelBusy.value) return
+        modelBusy.value = true
+        model.value = "GGUF: загружаю $path…"
+        bg {
+            val result = try {
+                Core.loadModel(path)
+            } catch (e: Throwable) {
+                "ошибка модели: ${e.message ?: e::class.java.simpleName}"
+            }
+            runOnUiThread {
+                model.value = result
+                modelBusy.value = false
+            }
+            refreshStats()
+        }
+    }
+
+    /** Выгрузить GGUF: память/чат/рой остаются, чат снова на toy-реплике. */
+    fun unloadModel() {
+        if (modelBusy.value) return
+        modelBusy.value = true
+        bg {
+            val result = try {
+                Core.unloadModel()
+                Core.modelStatus()
+            } catch (e: Throwable) {
+                "ошибка модели: ${e.message ?: e::class.java.simpleName}"
+            }
+            runOnUiThread {
+                model.value = result
+                modelBusy.value = false
+            }
+            refreshStats()
+        }
+    }
+
     fun doTurn(prompt: String) {
         val p = prompt.trim()
         if (p.isEmpty()) return
@@ -249,6 +408,7 @@ class MainActivity : ComponentActivity() {
             }
             push(Msg("рой", reply))
             refreshStats()
+            refreshModel()
         }
     }
 
@@ -488,11 +648,17 @@ fun DinetApp(activity: MainActivity) {
     val peers by activity.peers
     val netStatus by activity.netStatus
     val netConsent by activity.netConsent
+    val model by activity.model
+    val modelBusy by activity.modelBusy
     val list = rememberLazyListState()
     // Файловый picker: текст читается один раз в память, URI не хранится.
     val docPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri -> if (uri != null) activity.importDocument(uri) }
+    // GGUF picker: файл копируется в filesDir/models и грузится llama.cpp.
+    val modelPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri -> if (uri != null) activity.importModel(uri) }
     // лента чата всегда показывает ПОСЛЕДНИЙ ход (иначе после десятков
     // сообщений экран застывает на первом и ответ не виден)
     LaunchedEffect(msgs.size) {
@@ -516,6 +682,21 @@ fun DinetApp(activity: MainActivity) {
             }
             if (tab == 0) {
                 Text(stats, fontSize = 12.sp)
+                Text(model, fontSize = 11.sp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = { modelPicker.launch(arrayOf("*/*")) },
+                        enabled = !modelBusy,
+                    ) { Text(if (modelBusy) "Модель…" else "Загрузить GGUF") }
+                    Button(
+                        onClick = { activity.unloadModel() },
+                        enabled = !modelBusy,
+                    ) { Text("Выгрузить") }
+                    Text("локально, без сети", fontSize = 10.sp)
+                }
                 LazyColumn(
                     Modifier.fillMaxWidth().weight(1f).padding(vertical = 8.dp),
                     state = list,

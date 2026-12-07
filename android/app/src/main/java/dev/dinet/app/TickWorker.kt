@@ -40,7 +40,7 @@ class TickWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 
         val dir = File(applicationContext.filesDir, "dinet").absolutePath
         val opened = try {
-            Core.open(dir)
+            Core.openLite(dir)
         } catch (e: Throwable) {
             false
         }

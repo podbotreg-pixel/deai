@@ -11,8 +11,13 @@ object Core {
         System.loadLibrary("dinet_phone")
     }
 
-    /** Открыть/создать ядро в каталоге данных приложения. */
+    /** Открыть/создать ядро в каталоге данных приложения (UI; GGUF
+     *  автозагружается, если путь сохранён). */
     external fun open(dir: String): Boolean
+
+    /** Фоновый open: уже открытое ядро не трогает, иначе открывает без
+     *  автозагрузки GGUF — воркерам модель не нужна. */
+    external fun openLite(dir: String): Boolean
 
     /** Ход чата: ответ реплики роя (микроязык) или шаблон RAG. */
     external fun turn(prompt: String): String
@@ -23,6 +28,17 @@ object Core {
     /** Импорт локального документа в RAG-память (текст, до ~1 МБ).
      *  Документ режется на фрагменты и остаётся на устройстве. */
     external fun rememberDoc(text: String): String
+
+    /** Загрузить локальный GGUF по абсолютному пути (файл уже скопирован
+     *  в filesDir/models). Путь сохраняется и переживает force-stop.
+     *  Долгий вызов: только с фонового потока. */
+    external fun loadModel(path: String): String
+
+    /** Выгрузить GGUF и забыть путь: чат снова на toy-реплике роя. */
+    external fun unloadModel(): String
+
+    /** Статус GGUF: имя, МиБ, загрузка, ходы и длительность хода. */
+    external fun modelStatus(): String
 
     /** Счётчики одной строкой: модель/ходы/пары/память/эры/чек-пойнты. */
     external fun stats(): String

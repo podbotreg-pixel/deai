@@ -26,10 +26,12 @@ mod net;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dinet_chat::{ChatSession, ToyChatModel};
 use dinet_client::{pair_to_sample, pairs_to_batch};
+#[cfg(feature = "llama")]
+use dinet_llama::{LlamaChatModel, LlamaOptions};
 use dinet_fl::toy_llm::{LoRAAdapter, ToyModel};
 use dinet_memory::kv::KvStore;
 use dinet_node::swarm::{run_era_partition, Node, NodeId, SimConfig};
@@ -73,6 +75,16 @@ const P_CONSENT_NET: &str = "рой:consent_net";
 /// (`<base>.net-reg`) после последней сессии. Метрика для экрана «Рой»;
 /// сам реестр — append-only файл с нотарными печатями.
 const P_NET_REG: &str = "рой:net_reg";
+/// KV-ключ: путь к локальному GGUF (`llm:path`). Пишется ТОЛЬКО при
+/// успешной загрузке; при старте ядро пробует загрузить его снова, чтобы
+/// модель переживала force-stop. Путь не уходит на провод.
+const P_LLM_PATH: &str = "llm:path";
+/// Контекст/лимит генерации телефона: 512 токенов достаточно для RAG-хода
+/// и не раздувает KV-кэш; 64 новых токена — короткий ответ без «простыни».
+#[cfg(feature = "llama")]
+const LLM_CTX: u32 = 512;
+#[cfg(feature = "llama")]
+const LLM_MAX_TOKENS: usize = 64;
 
 /// f32-массив → little-endian байты (формат KV `рой:adapter`/`рой:proxy`).
 fn kv_f32(v: &[f32]) -> Vec<u8> {
@@ -96,6 +108,17 @@ fn kv_f32_back(b: &[u8]) -> Option<Vec<f32>> {
     )
 }
 
+/// Загруженная на телефон GGUF-модель и её счётчики. Держится в ядре до
+/// явной выгрузки/смены файла; веса читаются mmap и не уходят в сеть.
+#[cfg(feature = "llama")]
+pub struct LlmState {
+    pub model: LlamaChatModel,
+    pub path: PathBuf,
+    pub file_bytes: u64,
+    pub load_ms: f64,
+    pub turns: u64,
+}
+
 pub struct PhoneCore {
     pub session: ChatSession,
     pub node: Node,
@@ -115,6 +138,16 @@ pub struct PhoneCore {
     /// нулевой/начальный — микроязык отвечает argmax'ом базы, обычная
     /// речь — шаблонным режимом RAG (как в webchat).
     pub model: ToyChatModel,
+    /// Настоящая GGUF-модель (фича `llama`): пока загружена, ход чата
+    /// отвечает она, а toy-реплика остаётся для микроязыка/эр.
+    #[cfg(feature = "llama")]
+    pub llm: Option<LlmState>,
+    /// Последняя ошибка/пометка GGUF для UI (пусто — всё штатно).
+    pub llm_note: String,
+    /// Длительность последнего хода чата (мс) — честная метрика для UI.
+    pub last_turn_ms: f64,
+    /// Кто отвечал на последний ход: `llama.cpp(GGUF)` или `toy-v0`.
+    pub last_turn_model: &'static str,
     kv: KvStore,
 }
 
@@ -122,7 +155,19 @@ impl PhoneCore {
     /// Открыть/создать ядро. `base` — путь KV-файла сессии (каталог
     /// создаётся); рой-KV — сиблинг `<base>.рой`. Чек-пойнт роя
     /// восстанавливается: адаптер + счётчики переживают рестарт.
+    /// Загруженный ранее GGUF поднимается автоматически (foreground/UI).
     pub fn open(base: &Path) -> io::Result<PhoneCore> {
+        Self::open_with(base, true)
+    }
+
+    /// Ядро БЕЗ автозагрузки GGUF: фоновые WorkManager-воркеры (эра/сеть/
+    /// probe) не должны занимать сотни МиБ и секунды на модель, которая им
+    /// не нужна. Чат-UI открывает обычным `open`.
+    pub fn open_lite(base: &Path) -> io::Result<PhoneCore> {
+        Self::open_with(base, false)
+    }
+
+    fn open_with(base: &Path, load_llm: bool) -> io::Result<PhoneCore> {
         let session = ChatSession::open(base)?;
         let roi = base.with_extension("рой");
         let mut kv = KvStore::open(&roi)?;
@@ -181,7 +226,7 @@ impl PhoneCore {
             base: node.base.clone(),
             adapter: node.adapter.clone(),
         });
-        Ok(PhoneCore {
+        let mut core = PhoneCore {
             session,
             node,
             node_seed,
@@ -191,15 +236,207 @@ impl PhoneCore {
             last_pairs,
             base: base.to_path_buf(),
             model,
+            #[cfg(feature = "llama")]
+            llm: None,
+            llm_note: String::new(),
+            last_turn_ms: 0.0,
+            last_turn_model: "toy-v0",
             kv,
+        };
+        if load_llm {
+            core.restore_llm();
+        }
+        Ok(core)
+    }
+
+    /// Поднять GGUF, сохранённый прошлой сессией. Ошибка загрузки НЕ
+    /// закрывает ядро: чат остаётся на toy-реплике, а причина видна в
+    /// `model_status()`/UI. Модель может не влезть в память устройства —
+    /// это штатная деградация, не паника.
+    fn restore_llm(&mut self) {
+        #[cfg(feature = "llama")]
+        {
+            let Some(raw) = self.kv.get(P_LLM_PATH) else {
+                return;
+            };
+            let path = String::from_utf8_lossy(&raw).into_owned();
+            if path.trim().is_empty() {
+                return;
+            }
+            if !Path::new(&path).is_file() {
+                self.llm_note = format!(
+                    "GGUF из прошлого запуска не найден: {path}; работает toy-реплика"
+                );
+                return;
+            }
+            if let Err(e) = self.load_model(&path) {
+                self.llm_note = format!("GGUF не загрузился автоматически: {e}");
+            }
+        }
+    }
+
+    /// Ход чата: RAG из памяти + ответ. Если загружен GGUF — отвечает
+    /// llama.cpp, иначе toy-реплика роя (микроязык/шаблон RAG). Ход
+    /// persist'ится одинаково: память, история и пара обучения не зависят
+    /// от того, какая модель сгенерировала ответ.
+    pub fn turn(&mut self, prompt: &str) -> io::Result<String> {
+        let ts = now_ts();
+        let t = Instant::now();
+        #[cfg(feature = "llama")]
+        let result = if let Some(llm) = self.llm.as_mut() {
+            let r = self.session.turn(&mut llm.model, prompt, ts);
+            if r.is_ok() {
+                llm.turns += 1;
+            }
+            r
+        } else {
+            self.session.turn(&mut self.model, prompt, ts)
+        };
+        #[cfg(not(feature = "llama"))]
+        let result = self.session.turn(&mut self.model, prompt, ts);
+        let (answer, _sources) = result?;
+        self.last_turn_ms = t.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(feature = "llama")]
+        {
+            self.last_turn_model = if self.llm.is_some() {
+                "llama.cpp(GGUF)"
+            } else {
+                "toy-v0"
+            };
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            self.last_turn_model = "toy-v0";
+        }
+        Ok(answer)
+    }
+
+    /// Загрузить локальный GGUF в телефонное ядро. Файл уже должен лежать
+    /// на устройстве (SAF-копию делает Kotlin); путь сохраняется в KV и
+    /// переживает force-stop. Старая рабочая модель не выгружается, пока
+    /// новая не загрузилась успешно.
+    #[cfg(feature = "llama")]
+    pub fn load_model(&mut self, path: &str) -> Result<String, String> {
+        let p = PathBuf::from(path.trim());
+        if p.as_os_str().is_empty() {
+            return Err("пустой путь GGUF".into());
+        }
+        let meta = std::fs::metadata(&p)
+            .map_err(|e| format!("GGUF {}: {e}", p.display()))?;
+        if !meta.is_file() {
+            return Err(format!("не файл: {}", p.display()));
+        }
+        if meta.len() == 0 {
+            return Err(format!("пустой файл: {}", p.display()));
+        }
+        let opts = LlamaOptions {
+            ctx_len: LLM_CTX,
+            max_tokens: LLM_MAX_TOKENS,
+            temp: 0.7,
+            lora: None,
+            threads: 2,
+        };
+        let t = Instant::now();
+        let model = LlamaChatModel::load(&p, opts).map_err(|e| {
+            let msg = format!("llama.cpp: {e}");
+            self.llm_note = msg.clone();
+            msg
+        })?;
+        let load_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let file_bytes = meta.len();
+        let mut warn = String::new();
+        if let Err(e) = self.kv.put(P_LLM_PATH, p.to_string_lossy().as_bytes()) {
+            warn = format!("; путь не сохранён: {e}");
+        }
+        self.llm = Some(LlmState {
+            model,
+            path: p,
+            file_bytes,
+            load_ms,
+            turns: 0,
+        });
+        self.llm_note.clear();
+        let name = self
+            .llm
+            .as_ref()
+            .and_then(|l| l.path.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.gguf");
+        Ok(format!(
+            "GGUF загружен: {name} · {:.1} МиБ · {load_ms:.0} мс{warn}",
+            file_bytes as f64 / (1024.0 * 1024.0)
+        ))
+    }
+
+    /// Сборка без фичи `llama` (host-тесты, slim-клиент): честная ошибка
+    /// вместо тихой подмены модели.
+    #[cfg(not(feature = "llama"))]
+    pub fn load_model(&mut self, _path: &str) -> Result<String, String> {
+        Err("эта сборка без llama.cpp (feature llama не включена)".into())
+    }
+
+    /// Выгрузить GGUF и забыть сохранённый путь: следующий старт снова
+    /// работает на toy-реплике. Память/чат/рой не затрагиваются.
+    pub fn unload_model(&mut self) -> Result<String, String> {
+        let had = {
+            #[cfg(feature = "llama")]
+            {
+                self.llm.take().is_some()
+            }
+            #[cfg(not(feature = "llama"))]
+            {
+                false
+            }
+        };
+        self.llm_note.clear();
+        if let Err(e) = self.kv.delete(P_LLM_PATH) {
+            self.llm_note = format!("путь GGUF не удалён из KV: {e}");
+        }
+        Ok(if had {
+            "GGUF выгружен; чат снова отвечает toy-репликой роя".into()
+        } else {
+            "GGUF не был загружен; чат отвечает toy-репликой роя".into()
         })
     }
 
-    /// Ход чата: RAG из памяти + ответ реплики роя (микроязык — argmax
-    /// сети, обычная речь — шаблонный режим), ход persist'ится.
-    pub fn turn(&mut self, prompt: &str) -> io::Result<String> {
-        let (answer, _sources) = self.session.turn(&mut self.model, prompt, now_ts())?;
-        Ok(answer)
+    /// Состояние GGUF для UI: файл, размер, загрузка, число ходов и
+    /// длительность последнего хода. Без модели — честно говорит, что
+    /// работает toy-реплика, а не выдаёт шаблон за LLM.
+    pub fn model_status(&self) -> String {
+        let mut s = String::new();
+        #[cfg(feature = "llama")]
+        {
+            if let Some(llm) = &self.llm {
+                let name = llm
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.gguf");
+                s.push_str(&format!(
+                    "GGUF: {name} · {:.1} МиБ · загрузка {:.0} мс · ходов {}",
+                    llm.file_bytes as f64 / (1024.0 * 1024.0),
+                    llm.load_ms,
+                    llm.turns
+                ));
+            } else {
+                s.push_str("GGUF не загружен: работает toy-реплика роя и RAG.");
+            }
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            s.push_str("GGUF недоступен: сборка без feature llama; работает toy-реплика роя и RAG.");
+        }
+        if !self.llm_note.is_empty() {
+            s.push('\n');
+            s.push_str(&self.llm_note);
+        }
+        if self.last_turn_ms > 0.0 {
+            s.push_str(&format!(
+                "\nпоследний ход ({}, {:.0} мс)",
+                self.last_turn_model, self.last_turn_ms
+            ));
+        }
+        s
     }
 
     /// Учительская пара. Валидируется тем же кодом, что и рой-обучение
@@ -265,9 +502,24 @@ impl PhoneCore {
             Some(_) => "выключен (пользователем)",
             None => "выключен (по умолчанию)",
         };
+        #[cfg(feature = "llama")]
+        let gguf = match &self.llm {
+            Some(l) => format!(
+                "{} ({:.1} МиБ)",
+                l.path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("model.gguf"),
+                l.file_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            None => "нет (toy-реплика)".to_string(),
+        };
+        #[cfg(not(feature = "llama"))]
+        let gguf = "нет (сборка без llama)".to_string();
         format!(
             "на устройстве: память/чат {mem} Б, рой {roi} Б, реестр сети {reg} Б\n\
              чат: {} ходов, {} обучающих пар, {} фрагментов памяти\n\
+             GGUF: {gguf}\n\
              эры: {}, чек-пойнты: {}\n\
              сетевой вклад: {consent}; документы и переписка остаются локально",
             self.session.turns().len(),
@@ -432,11 +684,28 @@ impl PhoneCore {
         let _ = self.kv.put(P_NODE_STATE, state.as_bytes());
     }
 
+    /// Имя активной модели: загруженный GGUF важнее имени из прошлого
+    /// хода (после выгрузки сессия не должна врать «llama.cpp»).
+    fn current_model_name(&self) -> &'static str {
+        #[cfg(feature = "llama")]
+        {
+            if self.llm.is_some() {
+                "llama.cpp(GGUF)"
+            } else {
+                "toy-v0"
+            }
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            self.session.model_name()
+        }
+    }
+
     /// Счётчики для GUI одной строкой.
     pub fn stats(&self) -> String {
         format!(
             "модель: {}; ходы: {}; пары: {}; память: {}; эры: {}; чек-пойнты: {}",
-            self.session.model_name(),
+            self.current_model_name(),
             self.session.turns().len(),
             self.session.pairs().len(),
             self.session.memory_count(),
@@ -809,6 +1078,56 @@ mod tests {
         assert!(core.stats().contains("модель: toy-v0"));
         core.teach("ай ви ди би", "ви").unwrap();
         assert!(core.stats().contains("пары: 1"), "{}", core.stats());
+    }
+
+    /// Фоновые воркеры открывают ядро без GGUF: даже сохранённый битый
+    /// путь не должен тянуть модель в фоновый процесс.
+    #[test]
+    fn lite_open_does_not_touch_saved_gguf() {
+        let dir = tmp("lite-model");
+        {
+            let mut kv =
+                dinet_memory::kv::KvStore::open(&dir.with_extension("рой")).unwrap();
+            kv.put(P_LLM_PATH, b"/definitely/missing.gguf").unwrap();
+        }
+        let core = PhoneCore::open_lite(&dir).unwrap();
+        assert!(core.llm_note.is_empty(), "note: {}", core.llm_note);
+        assert_eq!(core.stats().split(';').next(), Some("модель: toy-v0"));
+        drop(core);
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("рой"));
+    }
+
+    /// Статус модели не выдаёт toy-реплику за GGUF: без файла честно
+    /// говорит «не загружен», ошибка загрузки не ломает ядро, выгрузка
+    /// возвращает toy-режим и стирает сохранённый путь.
+    #[test]
+    fn model_status_is_honest_and_load_failure_is_safe() {
+        let dir = tmp("model-status");
+        let mut core = PhoneCore::open(&dir).unwrap();
+        let advertised = core.model_status();
+        assert!(advertised.contains("GGUF"), "status: {advertised}");
+        assert!(advertised.contains("toy"), "status: {advertised}");
+        assert_eq!(core.stats().split(';').next(), Some("модель: toy-v0"));
+
+        let err = core
+            .load_model("/definitely/missing/model.gguf")
+            .expect_err("отсутствующий файл обязан дать ошибку");
+        assert!(
+            err.to_lowercase().contains("llama") || err.contains("GGUF"),
+            "err: {err}"
+        );
+        // ядро живо и по-прежнему на toy-реплике
+        assert_eq!(core.stats().split(';').next(), Some("модель: toy-v0"));
+        assert!(core.model_status().contains("toy"));
+
+        let note = core.unload_model().expect("выгрузка без модели безопасна");
+        assert!(note.contains("GGUF"), "note: {note}");
+        assert_eq!(core.stats().split(';').next(), Some("модель: toy-v0"));
+
+        drop(core);
+        let _ = std::fs::remove_file(&dir);
+        let _ = std::fs::remove_file(dir.with_extension("рой"));
     }
 
     /// «Второй мозг» на телефоне: локальный документ режется на фрагменты,

@@ -27,6 +27,9 @@
 //! ## Экспорты (`Java_dev_dinet_app_Core_*`)
 //! `open(dir): Bool` · `turn(prompt): String` ·
 //! `teach(prompt, answer): String` · `rememberDoc(text): String` ·
+//! `openLite(dir): Bool` (фон без GGUF) ·
+//! `loadModel(path): String` · `unloadModel(): String` ·
+//! `modelStatus(): String` ·
 //! `stats(): String` · `deviceStats(): String` · `tick(): String` ·
 //! `peer(addr): Bool` · `peers(): String` ·
 //! `net(): String` · `netConsent(): Bool` · `setNetConsent(on): Bool` ·
@@ -161,6 +164,34 @@ fn core<T>(f: impl FnOnce(&mut PhoneCore) -> Result<T, String>, err: &str) -> Re
     }
 }
 
+/// Открыть ядро из каталога. `lite` — без автозагрузки GGUF (фон), причём
+/// уже открытое ядро не заменяется: UI мог загрузить модель, и воркер не
+/// должен её выгружать.
+fn open_core(dir: &str, lite: bool) -> Result<bool, String> {
+    if lite {
+        let already = CORE
+            .lock()
+            .map_err(|_| "блокировка ядра отравлена".to_string())?
+            .is_some();
+        if already {
+            return Ok(true);
+        }
+    }
+    let c = if lite {
+        PhoneCore::open_lite(std::path::Path::new(dir))
+    } else {
+        PhoneCore::open(std::path::Path::new(dir))
+    }
+    .map_err(|e| format!("KV не открылся: {e}"))?;
+    *CORE
+        .lock()
+        .map_err(|_| "блокировка ядра отравлена".to_string())? = Some(c);
+    if let Ok(mut d) = CORE_DIR.lock() {
+        *d = Some(dir.to_string());
+    }
+    Ok(true)
+}
+
 /// Фон без UI: поднять ядро по запомненному каталогу, если оно не открыто.
 fn ensure_open() -> Result<(), String> {
     let empty = CORE
@@ -175,7 +206,8 @@ fn ensure_open() -> Result<(), String> {
         .map_err(|_| "блокировка каталога отравлена".to_string())?
         .clone()
         .ok_or_else(|| "tick: каталог ядра неизвестен (сначала open)".to_string())?;
-    let c = PhoneCore::open(std::path::Path::new(&dir))
+    // Фон без UI: GGUF не грузим — воркеру нужны KV/эра/сеть, а не модель.
+    let c = PhoneCore::open_lite(std::path::Path::new(&dir))
         .map_err(|e| format!("tick: KV не открылся: {e}"))?;
     *CORE
         .lock()
@@ -211,18 +243,26 @@ pub extern "C" fn Java_dev_dinet_app_Core_open(
         if dir.trim().is_empty() {
             return Err("пустой путь каталога".into());
         }
-        match PhoneCore::open(std::path::Path::new(&dir)) {
-            Ok(c) => {
-                *CORE
-                    .lock()
-                    .map_err(|_| "блокировка ядра отравлена".to_string())? = Some(c);
-                if let Ok(mut d) = CORE_DIR.lock() {
-                    *d = Some(dir);
-                }
-                Ok(true)
-            }
-            Err(e) => Err(format!("KV не открылся: {e}")),
+        open_core(&dir, false)
+    }) as u8
+}
+
+/// Фоновый `open`: если ядро уже открыто (UI), вернуть true и НЕ трогать
+/// его; иначе открыть без автозагрузки GGUF. Так воркер не выгружает
+/// модель из-под активного чата и не грузит её в свежем фоновом процессе.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_openLite(
+    env: Env,
+    _class: *mut c_void,
+    jdir: *mut c_void,
+) -> u8 {
+    safe(env, "openLite", false, || {
+        unsafe { guard(env) };
+        let dir = unsafe { read_string(env, jdir) };
+        if dir.trim().is_empty() {
+            return Err("пустой путь каталога".into());
         }
+        open_core(&dir, true)
     }) as u8
 }
 
@@ -273,6 +313,55 @@ pub extern "C" fn Java_dev_dinet_app_Core_rememberDoc(
         core(|c| c.remember_document(&text), "rememberDoc")
     });
     unsafe { write_string(env, &note) }
+}
+
+/// Загрузить локальный GGUF (Kotlin сначала копирует SAF-файл в
+/// filesDir/models). Долгий вызов (секунды) идёт на фоновом исполнителе
+/// UI; ядро под мьютексом, ход чата в это время ждёт. Возвращает
+/// человеческий итог или RuntimeException с причиной.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_loadModel(
+    env: Env,
+    _class: *mut c_void,
+    jpath: *mut c_void,
+) -> *mut c_void {
+    let note = safe(env, "loadModel", String::new(), || {
+        let path = unsafe { read_string(env, jpath) };
+        if path.trim().is_empty() {
+            return Err("пустой путь GGUF".into());
+        }
+        ensure_open()?;
+        core(|c| c.load_model(&path), "loadModel")
+    });
+    unsafe { write_string(env, &note) }
+}
+
+/// Выгрузить GGUF и стереть сохранённый путь: следующий старт — снова
+/// toy-реплика. Память/чат/рой не трогаются.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_unloadModel(
+    env: Env,
+    _class: *mut c_void,
+) -> *mut c_void {
+    let note = safe(env, "unloadModel", String::new(), || {
+        ensure_open()?;
+        core(|c| c.unload_model(), "unloadModel")
+    });
+    unsafe { write_string(env, &note) }
+}
+
+/// Статус GGUF для UI: имя, МиБ, загрузка, ходы и длительность последнего
+/// хода. Без модели честно пишет, что работает toy-реплика.
+#[no_mangle]
+pub extern "C" fn Java_dev_dinet_app_Core_modelStatus(
+    env: Env,
+    _class: *mut c_void,
+) -> *mut c_void {
+    let text = safe(env, "modelStatus", String::new(), || {
+        ensure_open()?;
+        core(|c| Ok(c.model_status()), "modelStatus")
+    });
+    unsafe { write_string(env, &text) }
 }
 
 #[no_mangle]

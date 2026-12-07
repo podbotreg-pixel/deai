@@ -558,6 +558,9 @@ design partners, один-два убедительных сценария и д
 - [ ] 20 design partners; 10 интервью; 5 внешних узлов.
 - [x] Публичный eval baseline + model card v0 (`eval-baseline`, toy/RAG/swarm, `MODEL_CARD.md`).
 - [x] Локальный latency/throughput baseline llama.cpp (`llm-bench`, `docs/LLM-BENCH.md`).
+- [x] Android: реальный GGUF в приложении (SAF → llama.cpp, путь переживает
+  force-stop; smoke на эмуляторе — 0.1–0.3 с загрузка / 0.4–2 с ход).
+  Телефонный замер и внутренняя бета — ещё нет.
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.

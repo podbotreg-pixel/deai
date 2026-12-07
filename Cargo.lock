@@ -672,6 +672,7 @@ dependencies = [
  "dinet-client",
  "dinet-crypto",
  "dinet-fl",
+ "dinet-llama",
  "dinet-memory",
  "dinet-node",
  "dinet-p2p",

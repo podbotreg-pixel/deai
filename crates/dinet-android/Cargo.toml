@@ -13,6 +13,13 @@ description = "Телефонное ядро DI-NET (M3): тот же Rust-ст�
 name = "dinet_phone"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# llama.cpp/GGUF на телефоне: сборка идёт с NDK (см. build-android.sh).
+# По умолчанию выключено, чтобы host-тесты не тянули C++ и 100+ МБ моделей;
+# Android-сборка включает фичу явно.
+default = []
+llama = ["dep:dinet-llama"]
+
 [dev-dependencies]
 dinet-testkit = { path = "../dinet-testkit" }
 
@@ -21,6 +28,7 @@ dinet-chat = { path = "../dinet-chat" }
 dinet-client = { path = "../dinet-client" }
 dinet-crypto = { path = "../dinet-crypto" }
 dinet-fl = { path = "../dinet-fl" }
+dinet-llama = { path = "../dinet-llama", optional = true }
 dinet-memory = { path = "../dinet-memory" }
 dinet-node = { path = "../dinet-node" }
 dinet-p2p = { path = "../dinet-p2p" }
