@@ -2,16 +2,18 @@
 //!
 //! Это НЕ бенчмарк общей LLM. Toy-модель — детерминированный полигон
 //! федеративного обучения: словарь 8 токенов, контекст 4 токена, правило
-//! `next = (t3 + 1) % 8`, обучаемый LoRA-адаптер 128 параметров. Baseline
+//! `next = (t3 + 1) % 8`, обучаемый LoRA-адаптер 448 параметров. Baseline
 //! нужен, чтобы любой мог повторить замеры одной командой и увидеть, что
 //! именно проверяет проект, а что пока не проверяет.
 //!
-//! Два независимых замера:
+//! Три независимых замера:
 //! - `toy`: точность next-token на фиксированном held-out наборе до и после
 //!   локального обучения (без DP-шума: σ=0, чтобы измерять обучение, а не
 //!   приватность);
 //! - `rag`: hit@1 / hit@3 / MRR локального поиска по фиксированному набору
-//!   документов и вопросов (hash-эмбеддинг, без сети и без облака).
+//!   документов и вопросов (hash-эмбеддинг, без сети и без облака);
+//! - `swarm`: 6 узлов / 4 эры / 20% Byzantine на in-memory mesh — проверка
+//!   masked-агрегации, reveal-скрининга и чек-пойнтов (σ=0, DP-бюджет снят).
 //!
 //! Всё детерминировано сидами; сеть не используется; персональных данных нет.
 
@@ -23,7 +25,7 @@ use dinet_fl::toy_llm::{local_fit, LoRAAdapter, ToyBase, ToyModel};
 use dinet_fl::Lcg;
 use dinet_memory::kv::KvStore;
 use dinet_memory::rag::{search_store, store_doc};
-use dinet_node::swarm::accuracy;
+use dinet_node::swarm::{accuracy, simulate, SimConfig};
 
 pub const SCHEMA: &str = "dinet-eval-baseline/v0";
 pub const MODEL: &str = "toy-v0";
@@ -36,6 +38,12 @@ pub const LOCAL_STEPS: u32 = 150;
 pub const LOCAL_LR: f32 = 0.7;
 pub const LOCAL_LAMBDA: f32 = 2.0;
 pub const LOCAL_MAX_NORM: f32 = 100.0;
+pub const SWARM_NODES: usize = 6;
+pub const SWARM_ERAS: u32 = 4;
+pub const SWARM_BYZANTINE_PCT: f32 = 0.20;
+pub const SWARM_REVEAL_EVERY: u32 = 2;
+pub const SWARM_TRAIN_STEPS: u32 = 40;
+pub const SWARM_SEED: u64 = 2_026;
 
 /// Фиксированные документы RAG-памяти. Тексты короткие и синтетические:
 /// в них нет персональных данных, только маркеры для проверки поиска.
@@ -90,15 +98,33 @@ pub struct RagEval {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SwarmEval {
+    pub nodes: usize,
+    pub eras: u32,
+    pub byzantine_pct: f32,
+    pub train_steps: u32,
+    pub checkpoints: u32,
+    pub start_accuracy: f32,
+    pub final_accuracy: f32,
+    pub mean_contributors: f32,
+    pub dropped_total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Baseline {
     pub toy: ToyEval,
     pub rag: RagEval,
+    pub swarm: SwarmEval,
 }
 
 /// Полный прогон baseline. Детерминирован: повторный вызов даёт те же числа.
 #[must_use]
 pub fn run() -> Baseline {
-    Baseline { toy: run_toy_eval(), rag: run_rag_eval() }
+    Baseline {
+        toy: run_toy_eval(),
+        rag: run_rag_eval(),
+        swarm: run_swarm_eval(),
+    }
 }
 
 /// Точность next-token до/после локального обучения на held-out наборе.
@@ -177,6 +203,49 @@ pub fn run_rag_eval() -> RagEval {
     out
 }
 
+/// Сетевой baseline: 6 узлов, 4 эры, 20% Byzantine, σ=0 (агрегация, не DP).
+/// Финальную точность читаем с честного узла, а не с первого (он Byzantine).
+#[must_use]
+pub fn run_swarm_eval() -> SwarmEval {
+    let cfg = SimConfig {
+        byzantine_pct: SWARM_BYZANTINE_PCT,
+        reveal_every: SWARM_REVEAL_EVERY,
+        train_steps: SWARM_TRAIN_STEPS,
+        sigma: 0.0,
+        // σ=0 ⇒ ε=∞, и дефолтный DP-бюджет молча пропускал бы
+        // индивидуальные reveal-релизы. Для замера агрегации бюджет
+        // снят явно: baseline не оценивает DP.
+        dp_budget: f32::INFINITY,
+        ..SimConfig::default()
+    };
+    let (reports, nodes) = simulate(SWARM_NODES, SWARM_ERAS, cfg, SWARM_SEED);
+    let n_byz = ((SWARM_NODES as f32 * SWARM_BYZANTINE_PCT) as usize)
+        .min(nodes.len().saturating_sub(1));
+    let eval = honesty_batch(EVAL_SIZE, EVAL_SEED);
+    let start = ToyModel {
+        base: ToyBase::from_seed(WORLD_SEED),
+        adapter: LoRAAdapter::lora_init(42),
+    };
+    let final_model = ToyModel {
+        base: nodes[n_byz].base.clone(),
+        adapter: nodes[n_byz].adapter.clone(),
+    };
+    let checkpoints = reports.iter().filter(|r| r.checkpoint_id.is_some()).count() as u32;
+    let mean_contributors = reports.iter().map(|r| r.contributors).sum::<usize>() as f32
+        / reports.len() as f32;
+    SwarmEval {
+        nodes: SWARM_NODES,
+        eras: SWARM_ERAS,
+        byzantine_pct: SWARM_BYZANTINE_PCT,
+        train_steps: SWARM_TRAIN_STEPS,
+        checkpoints,
+        start_accuracy: accuracy(&start, &eval),
+        final_accuracy: accuracy(&final_model, &eval),
+        mean_contributors,
+        dropped_total: reports.iter().map(|r| r.dropped.len()).sum(),
+    }
+}
+
 /// JSON-представление baseline (стабильный порядок полей, без зависимостей).
 #[must_use]
 pub fn to_json(b: &Baseline) -> String {
@@ -203,7 +272,18 @@ pub fn to_json(b: &Baseline) -> String {
             "    \"hit_at_3\": {hit3:.6},\n",
             "    \"mrr\": {mrr:.6}\n",
             "  }},\n",
-            "  \"privacy\": \"no network, no telemetry, no personal data; toy eval uses sigma=0\"\n",
+            "  \"swarm\": {{\n",
+            "    \"nodes\": {swarm_nodes},\n",
+            "    \"eras\": {swarm_eras},\n",
+            "    \"byzantine_pct\": {swarm_byz:.6},\n",
+            "    \"train_steps\": {swarm_steps},\n",
+            "    \"checkpoints\": {swarm_cps},\n",
+            "    \"start_accuracy\": {swarm_start:.6},\n",
+            "    \"final_accuracy\": {swarm_final:.6},\n",
+            "    \"mean_contributors\": {swarm_contrib:.6},\n",
+            "    \"dropped_total\": {swarm_dropped}\n",
+            "  }},\n",
+            "  \"privacy\": \"no network, no telemetry, no personal data; toy/swarm evals use sigma=0\"\n",
             "}}\n"
         ),
         schema = SCHEMA,
@@ -222,6 +302,15 @@ pub fn to_json(b: &Baseline) -> String {
         hit1 = b.rag.hit_at_1,
         hit3 = b.rag.hit_at_3,
         mrr = b.rag.mrr,
+        swarm_nodes = b.swarm.nodes,
+        swarm_eras = b.swarm.eras,
+        swarm_byz = b.swarm.byzantine_pct,
+        swarm_steps = b.swarm.train_steps,
+        swarm_cps = b.swarm.checkpoints,
+        swarm_start = b.swarm.start_accuracy,
+        swarm_final = b.swarm.final_accuracy,
+        swarm_contrib = b.swarm.mean_contributors,
+        swarm_dropped = b.swarm.dropped_total,
     )
 }
 
@@ -233,7 +322,9 @@ pub fn to_text(b: &Baseline) -> String {
          toy: base {:.3} → trained {:.3} (Δ {:+.3}), delta L2 {:.3}, \
          train {} / eval {} / steps {}\n\
          rag: hit@1 {:.3}, hit@3 {:.3}, MRR {:.3} ({} документов, {} вопросов)\n\
-         сеть: не используется; персональных данных нет; toy eval σ=0",
+         swarm: {} узлов / {} эры ({:.0}% Byzantine, {} шагов, σ=0): start {:.3} → final {:.3}, \
+         checkpoints {}, средний вклад {:.1}, отброшено {}\n\
+         сеть: не используется; персональных данных нет; toy/swarm eval σ=0",
         b.toy.base_accuracy,
         b.toy.trained_accuracy,
         b.toy.trained_accuracy - b.toy.base_accuracy,
@@ -246,6 +337,15 @@ pub fn to_text(b: &Baseline) -> String {
         b.rag.mrr,
         b.rag.docs,
         b.rag.queries,
+        b.swarm.nodes,
+        b.swarm.eras,
+        b.swarm.byzantine_pct * 100.0,
+        b.swarm.train_steps,
+        b.swarm.start_accuracy,
+        b.swarm.final_accuracy,
+        b.swarm.checkpoints,
+        b.swarm.mean_contributors,
+        b.swarm.dropped_total,
     )
 }
 
@@ -304,6 +404,23 @@ mod tests {
     }
 
     #[test]
+    fn swarm_eval_is_deterministic_and_improves() {
+        let a = run_swarm_eval();
+        let b = run_swarm_eval();
+        assert_eq!(a, b, "swarm eval недетерминирован");
+        assert_eq!(a.nodes, SWARM_NODES);
+        assert_eq!(a.eras, SWARM_ERAS);
+        assert!(a.checkpoints >= 1, "сетевые эры не дали чек-пойнтов");
+        assert!(
+            a.final_accuracy > a.start_accuracy + 0.3,
+            "сетевые эры не дали прироста: start {:.3} → final {:.3}",
+            a.start_accuracy,
+            a.final_accuracy
+        );
+        assert!(a.mean_contributors > 0.0);
+    }
+
+    #[test]
     fn json_has_schema_and_metrics() {
         let b = run();
         let j = to_json(&b);
@@ -311,6 +428,8 @@ mod tests {
         assert!(j.contains(SCHEMA));
         assert!(j.contains("\"trained_accuracy\""));
         assert!(j.contains("\"hit_at_1\""));
+        assert!(j.contains("\"swarm\""));
+        assert!(j.contains("\"final_accuracy\""));
         assert!(j.contains("\"privacy\""));
     }
 }

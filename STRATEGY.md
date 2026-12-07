@@ -556,7 +556,7 @@ design partners, один-два убедительных сценария и д
 - [ ] Onboarding ≤ 5 минут; экран «что осталось на устройстве»
   (webchat/Android — [x], Qt — в работе; замер на внешних людях — нет).
 - [ ] 20 design partners; 10 интервью; 5 внешних узлов.
-- [x] Публичный eval baseline + model card v0 (`eval-baseline`, `MODEL_CARD.md`).
+- [x] Публичный eval baseline + model card v0 (`eval-baseline`, toy/RAG/swarm, `MODEL_CARD.md`).
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.

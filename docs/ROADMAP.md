@@ -1264,17 +1264,22 @@ Deep-link'и с двумя query-параметрами требуют кавы�
       (TTFUA 0.13 с на пустой памяти), но замер на 5 внешних людях
       ещё не сделан — это следующий шаг после 20 design partners.
 - [ ] 20 design partners; 10 интервью; 5 внешних узлов.
-- [x] Публичный eval baseline + model card v0 (2026-12-06):
-      `cargo run -p dinet-client --bin eval-baseline` — детерминированный
-      замер без сети и персональных данных: toy-v0 base 0.109 → trained
-      0.992 на held-out 256 (train 128, 150 шагов, σ=0), RAG hit@1 0.750,
-      hit@3 1.000, MRR 0.854 на 8 синтетических документах/вопросах;
-      `--json`/`--out` — машинный артефакт. `MODEL_CARD.md` фиксирует
-      назначение, данные, метрики, privacy (DP не оценивается) и ограничения
-      (toy-масштаб, курируемый RAG, нет llama.cpp/внешнего аудита).
+- [x] Публичный eval baseline + model card v0 (2026-12-06; swarm —
+      2026-12-07): `cargo run -p dinet-client --bin eval-baseline` —
+      детерминированный замер без сети и персональных данных: toy-v0 base
+      0.109 → trained 0.992 на held-out 256 (train 128, 150 шагов, σ=0),
+      RAG hit@1 0.750, hit@3 1.000, MRR 0.854 на 8 синтетических
+      документах/вопросах; сетевой прогон 6 узлов / 4 эры / 20% Byzantine
+      / 40 шагов (σ=0, DP-бюджет снят): start 0.109 → final 0.977 на
+      честном узле, 2 чек-пойнта, средний вклад 5.5, 2 отброса
+      византийского вклада. `--json`/`--out` — машинный артефакт.
+      `MODEL_CARD.md` фиксирует назначение, данные, метрики, privacy
+      (DP не оценивается) и ограничения (toy-масштаб, маленький swarm,
+      in-memory mesh, нет llama.cpp/внешнего аудита).
       Тесты: `toy_eval_is_deterministic_and_learns`,
       `rag_eval_is_deterministic_and_finds_docs`,
-      `json_has_schema_and_metrics` (3 в dinet-client).
+      `swarm_eval_is_deterministic_and_improves`,
+      `json_has_schema_and_metrics` (4 в dinet-client).
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
       флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat —
       сеть только явным `--net` (M3 шаг 6).
