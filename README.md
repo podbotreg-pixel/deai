@@ -50,6 +50,12 @@
 `cargo run --release -p dinet-llama --bin llm-bench -- --model PATH.gguf`.
 Замеры и оговорки — [`docs/LLM-BENCH.md`](docs/LLM-BENCH.md).
 
+Качество реальной GGUF-модели (rule-based smoke, **не** бенчмарк):
+`cargo run --release -p dinet-llama --bin llm-quality -- --model PATH.gguf`.
+9 фиксированных задач: grounded-контекст, честное «не знаю», простые
+инструкции; детерминированно, без сети. Результаты и ограничения —
+[`docs/LLM-QUALITY.md`](docs/LLM-QUALITY.md).
+
 ## Структура репозитория
 
 ```

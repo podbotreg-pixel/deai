@@ -1320,6 +1320,19 @@ Deep-link'и с двумя query-параметрами требуют кавы�
       — load 1.1 с, первый токен 579 мс, decode 9.1 tok/s. Это не
       quality-eval и не mobile-замер; оговорки — `docs/LLM-BENCH.md`.
       Тесты: 5 unit-тестов парсера/медианы/JSON в бине.
+- [x] Rule-based quality smoke реальной llama.cpp (2026-12-07):
+      `cargo run --release -p dinet-llama --bin llm-quality --
+      --model PATH.gguf` — 9 фиксированных задач (4 grounded с
+      обманками, 2 «чего нет в памяти», 3 инструкции), `temp=0`,
+      без сети; JSON-схема `dinet-llm-quality/v0`. Живьём на i7-11800H
+      (2 потока, release): SmolLM2-135M Q8 — 0/9; Qwen2.5-1.5B Q4 —
+      7/9 (grounded 4/4, но clean 0/4: верный первый ответ, затем
+      выдуманный диалог с обманкой; unknown 0/2); Qwen2.5-3B Q4 —
+      9/9 clean 9/9, честные отказы. Это smoke на 9 задачах, не
+      бенчмарк и не mobile-замер; оговорки — `docs/LLM-QUALITY.md`.
+      Найденный дефект: генерация не останавливается на новом
+      `Вопрос:`/`Human:` — следующий срез (stop-последовательности).
+      Тесты: 12 unit-тестов правил в бине (без модели).
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
       флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat —
       сеть только явным `--net` (M3 шаг 6).
