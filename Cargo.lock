@@ -736,6 +736,7 @@ name = "dinet-llama"
 version = "0.1.0"
 dependencies = [
  "dinet-chat",
+ "dinet-crypto",
  "dinet-train",
  "llama-cpp-2",
  "llama-cpp-sys-2",

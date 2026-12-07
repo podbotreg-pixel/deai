@@ -1280,6 +1280,16 @@ Deep-link'и с двумя query-параметрами требуют кавы�
       `rag_eval_is_deterministic_and_finds_docs`,
       `swarm_eval_is_deterministic_and_improves`,
       `json_has_schema_and_metrics` (4 в dinet-client).
+- [x] Локальный latency/throughput baseline реальной llama.cpp
+      (2026-12-07): `cargo run --release -p dinet-llama --bin llm-bench --
+      --model PATH.gguf` — загрузка, prefill, первый токен и decode tok/s
+      без сети; JSON-схема `dinet-llm-bench/v0`. Живьём на i7-11800H
+      (2 потока, release, медиана 3 прогонов): SmolLM2-135M Q8 — load
+      83–89 мс, первый токен 84 мс, decode 110 tok/s; Qwen2.5-1.5B Q4 —
+      load 655 мс, первый токен 283 мс, decode 17.4 tok/s; Qwen2.5-3B Q4
+      — load 1.1 с, первый токен 579 мс, decode 9.1 tok/s. Это не
+      quality-eval и не mobile-замер; оговорки — `docs/LLM-BENCH.md`.
+      Тесты: 5 unit-тестов парсера/медианы/JSON в бине.
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
       флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat —
       сеть только явным `--net` (M3 шаг 6).

@@ -67,6 +67,22 @@ pub struct LlamaOptions {
     pub threads: usize,
 }
 
+/// Тайминги и счётчики одного хода (llm-bench; чат их не использует).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub tokenize_ms: f64,
+    /// Декод промпта (prefill).
+    pub prefill_ms: f64,
+    /// Суммарный декод сгенерированных токенов (без сэмплинга).
+    pub decode_ms: f64,
+    /// От старта хода до первого отданного токена (включая prefill).
+    pub first_token_ms: f64,
+    /// Полный ход: токенизация, контекст, prefill, сэмплинг, декод.
+    pub total_ms: f64,
+}
+
 impl Default for LlamaOptions {
     fn default() -> Self {
         LlamaOptions { ctx_len: 512, max_tokens: 32, temp: 0.8, lora: None, threads: 2 }
@@ -151,12 +167,25 @@ impl LlamaChatModel {
         prompt: &str,
         on: &mut dyn FnMut(&[u8]),
     ) -> Result<Vec<u8>, (String, String)> {
+        self.generate_stream_stats(prompt, on)
+            .map(|(bytes, _stats)| bytes)
+    }
+
+    /// То же ядро, но с таймингами и счётчиками токенов для llm-bench.
+    fn generate_stream_stats(
+        &mut self,
+        prompt: &str,
+        on: &mut dyn FnMut(&[u8]),
+    ) -> Result<(Vec<u8>, GenStats), (String, String)> {
+        let t_start = std::time::Instant::now();
+        let t_tokenize = std::time::Instant::now();
         let (eos, prompt_tokens) = {
             let vocab = self.model.vocab();
             let eos = vocab.eos();
             let toks = vocab.tokenize(prompt.as_bytes(), true, true);
             (eos, toks)
         };
+        let tokenize_ms = t_tokenize.elapsed().as_secs_f64() * 1000.0;
         // реванш prompt в контекст (левосторонее обрезание: держим хвост)
         let room = (self.opts.ctx_len as usize).saturating_sub(self.opts.max_tokens + 4);
         let prompt_tokens: Vec<LlamaToken> = if prompt_tokens.len() > room {
@@ -217,8 +246,10 @@ impl LlamaChatModel {
                 .add(*t, pos as i32, &[0], pos == last)
                 .map_err(|e| (format!("batch-prompt: {e}"), String::new()))?;
         }
+        let t_prefill = std::time::Instant::now();
         ctx.decode(&mut batch)
             .map_err(|e| (format!("decode: {e}"), String::new()))?;
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let mut sampler = LlamaSampler::chain_simple(vec![
             LlamaSampler::temp(self.opts.temp),
@@ -228,6 +259,9 @@ impl LlamaChatModel {
             LlamaSampler::dist(seed()),
         ]);
         let mut out: Vec<u8> = Vec::new();
+        let mut generated_tokens = 0usize;
+        let mut decode_ms = 0.0f64;
+        let mut first_token_ms: Option<f64> = None;
         for step in 0..self.opts.max_tokens {
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
             sampler.accept(token);
@@ -243,6 +277,10 @@ impl LlamaChatModel {
             let printed = String::from_utf8_lossy(&piece).into_owned();
             on(&piece);
             out.extend_from_slice(&piece);
+            generated_tokens += 1;
+            if first_token_ms.is_none() {
+                first_token_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
+            }
             {
                 let pos = prompt_tokens.len() as i32 + step as i32;
                 batch.clear();
@@ -250,10 +288,30 @@ impl LlamaChatModel {
                     .add(token, pos, &[0], true)
                     .map_err(|e| (format!("batch-step: {e}"), printed.clone()))?;
             }
+            let t_decode = std::time::Instant::now();
             ctx.decode(&mut batch)
                 .map_err(|e| (format!("decode-step: {e}"), printed.clone()))?;
+            decode_ms += t_decode.elapsed().as_secs_f64() * 1000.0;
         }
-        Ok(out)
+        let stats = GenStats {
+            prompt_tokens: prompt_tokens.len(),
+            generated_tokens,
+            tokenize_ms,
+            prefill_ms,
+            decode_ms,
+            first_token_ms: first_token_ms.unwrap_or(0.0),
+            total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+        };
+        Ok((out, stats))
+    }
+
+    /// Один замер хода для llm-bench: текст ответа + статистика.
+    pub fn bench_turn(&mut self, prompt: &str) -> Result<(String, GenStats), String> {
+        let (bytes, stats) = self
+            .generate_stream_stats(prompt, &mut |_| {})
+            .map_err(|(e, _)| e)?;
+        let text = String::from_utf8(bytes).map_err(|e| format!("utf8: {e}"))?;
+        Ok((text, stats))
     }
 }
 

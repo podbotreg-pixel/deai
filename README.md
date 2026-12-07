@@ -46,6 +46,10 @@
 20% Byzantine; фиксированные сиды, без сети).
 Результаты и ограничения — [`MODEL_CARD.md`](MODEL_CARD.md).
 
+Скорость реальной llama.cpp (загрузка, prefill, первый токен, decode tok/s):
+`cargo run --release -p dinet-llama --bin llm-bench -- --model PATH.gguf`.
+Замеры и оговорки — [`docs/LLM-BENCH.md`](docs/LLM-BENCH.md).
+
 ## Структура репозитория
 
 ```
