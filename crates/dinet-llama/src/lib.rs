@@ -105,6 +105,38 @@ fn stop_holdback(bytes: &[u8]) -> usize {
     best
 }
 
+/// Дополнительные стоп-последовательности запроса: работают вместе со
+/// встроенными маркерами ролей. Пустые строки игнорируются.
+fn stop_pos_with(bytes: &[u8], extra: &[String]) -> Option<usize> {
+    let mut best = stop_pos(bytes);
+    for s in extra.iter().filter(|s| !s.is_empty()) {
+        if let Some(p) = bytes.windows(s.len()).position(|w| w == s.as_bytes()) {
+            best = Some(best.map_or(p, |b| b.min(p)));
+        }
+    }
+    best
+}
+
+/// Удержание хвоста с учётом дополнительных стоп-строк запроса.
+fn stop_holdback_with(bytes: &[u8], extra: &[String]) -> usize {
+    let mut best = stop_holdback(bytes);
+    let max_extra = extra.iter().map(|s| s.len()).max().unwrap_or(0);
+    if max_extra == 0 {
+        return best;
+    }
+    let start = bytes.len().saturating_sub(max_extra.saturating_sub(1));
+    for i in start..bytes.len() {
+        let suffix = &bytes[i..];
+        if extra
+            .iter()
+            .any(|s| !s.is_empty() && s.as_bytes().starts_with(suffix))
+        {
+            best = best.max(suffix.len());
+        }
+    }
+    best
+}
+
 /// Настройки узла-модели llama.cpp.
 #[derive(Debug, Clone)]
 pub struct LlamaOptions {
@@ -137,12 +169,29 @@ pub struct GenStats {
     pub first_token_ms: f64,
     /// Полный ход: токенизация, контекст, prefill, сэмплинг, декод.
     pub total_ms: f64,
+    /// Генерация оборвана лимитом `max_tokens`, а не EOS/стоп-строкой.
+    /// Нужно для честного `finish_reason` OpenAI API.
+    pub stopped_by_limit: bool,
 }
 
 impl Default for LlamaOptions {
     fn default() -> Self {
         LlamaOptions { ctx_len: 512, max_tokens: 32, temp: 0.8, lora: None, threads: 2 }
     }
+}
+
+/// Переопределения одного запроса (OpenAI-совместимый API). Не меняют
+/// загруженную модель и контекст: только лимит, сэмплинг и стоп-строки.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GenOptions {
+    pub max_tokens: Option<usize>,
+    pub temp: Option<f32>,
+    /// nucleus sampling; `Some(1.0)` — без отсечения.
+    pub top_p: Option<f32>,
+    /// Фиксированный seed для воспроизводимости (0 — валидное значение).
+    pub seed: Option<u32>,
+    /// Дополнительные стоп-последовательности (OpenAI `stop`).
+    pub stop: Vec<String>,
 }
 
 /// Текст из накопленных байт: незавершённый UTF-8-хвост (лимит токенов
@@ -258,6 +307,18 @@ impl LlamaChatModel {
         prompt: &str,
         on: &mut dyn FnMut(&[u8]),
     ) -> Result<(Vec<u8>, GenStats), (String, String)> {
+        self.generate_stream_stats_with(prompt, &GenOptions::default(), on)
+    }
+
+    /// Ядро генерации с переопределениями запроса (OpenAI API):
+    /// `max_tokens`/`temp`/`top_p`/`seed`/`stop`. Контекст и потоки
+    /// остаются из `LlamaOptions`.
+    pub fn generate_stream_stats_with(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&[u8]),
+    ) -> Result<(Vec<u8>, GenStats), (String, String)> {
         let t_start = std::time::Instant::now();
         let t_tokenize = std::time::Instant::now();
         let (eos, prompt_tokens) = {
@@ -267,8 +328,17 @@ impl LlamaChatModel {
             (eos, toks)
         };
         let tokenize_ms = t_tokenize.elapsed().as_secs_f64() * 1000.0;
+        // Лимит запроса не может превысить контекст: оставляем место
+        // хотя бы под один токен промпта и служебный запас.
+        let max_tokens = gen
+            .max_tokens
+            .unwrap_or(self.opts.max_tokens)
+            .max(1)
+            .min((self.opts.ctx_len as usize).saturating_sub(4).max(1));
         // реванш prompt в контекст (левосторонее обрезание: держим хвост)
-        let room = (self.opts.ctx_len as usize).saturating_sub(self.opts.max_tokens + 4);
+        let room = (self.opts.ctx_len as usize)
+            .saturating_sub(max_tokens + 4)
+            .max(1);
         let prompt_tokens: Vec<LlamaToken> = if prompt_tokens.len() > room {
             prompt_tokens[prompt_tokens.len() - room..].to_vec()
         } else {
@@ -318,7 +388,7 @@ impl LlamaChatModel {
                 eprintln!("[train] LoRA не наложен: {e}");
             }
         }
-        let mut batch = LlamaBatch::new(prompt_tokens.len() + self.opts.max_tokens + 1, 1);
+        let mut batch = LlamaBatch::new(prompt_tokens.len() + max_tokens + 1, 1);
         let last = prompt_tokens.len().saturating_sub(1);
         for (pos, t) in prompt_tokens.iter().enumerate() {
             // logits только на последнем токене промпта — с ним читаем
@@ -332,22 +402,29 @@ impl LlamaChatModel {
             .map_err(|e| (format!("decode: {e}"), String::new()))?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
-        let mut sampler = LlamaSampler::chain_simple(vec![
-            LlamaSampler::temp(self.opts.temp),
-            // seed меняется от вызова к вызову: ретрай после ошибки должен
-            // СЭМПЛИРОВАТЬ, а не упорно повторять тот же ход (при temp=0
-            // сид не влияет — распределение одно-горячее)
-            LlamaSampler::dist(seed()),
-        ]);
+        let temp = gen.temp.unwrap_or(self.opts.temp);
+        let mut chain = vec![LlamaSampler::temp(temp)];
+        if let Some(p) = gen.top_p {
+            if p < 1.0 {
+                chain.push(LlamaSampler::top_p(p, 1));
+            }
+        }
+        // seed запроса делает ход воспроизводимым; без него — время.
+        // Один dist в цепочке: второй пересэмплировал бы первый.
+        chain.push(LlamaSampler::dist(gen.seed.unwrap_or_else(seed)));
+        let mut sampler = LlamaSampler::chain_simple(chain);
         let mut out: Vec<u8> = Vec::new();
         let mut emitted = 0usize;
         let mut generated_tokens = 0usize;
         let mut decode_ms = 0.0f64;
         let mut first_token_ms: Option<f64> = None;
-        for step in 0..self.opts.max_tokens {
+        // true, пока цикл не прерван EOS или стоп-строкой.
+        let mut stopped_by_limit = true;
+        for step in 0..max_tokens {
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
             sampler.accept(token);
             if token == eos {
+                stopped_by_limit = false;
                 break;
             }
             let piece = {
@@ -362,8 +439,9 @@ impl LlamaChatModel {
             }
             // Стоп-последовательность: модель начала новый выдуманный
             // вопрос/роль. Обрезаем ДО маркера и прекращаем генерацию.
-            if let Some(p) = stop_pos(&out) {
+            if let Some(p) = stop_pos_with(&out, &gen.stop) {
                 debug_assert!(p >= emitted, "стоп-маркер не мог быть отдан");
+                stopped_by_limit = false;
                 out.truncate(p);
                 if emitted < out.len() {
                     on(&out[emitted..]);
@@ -373,7 +451,7 @@ impl LlamaChatModel {
             }
             // Хвост, который может стать началом маркера, придерживаем:
             // потоковый получатель не должен увидеть полмаркера.
-            let safe_end = out.len() - stop_holdback(&out);
+            let safe_end = out.len() - stop_holdback_with(&out, &gen.stop);
             if safe_end > emitted {
                 on(&out[emitted..safe_end]);
                 emitted = safe_end;
@@ -402,6 +480,7 @@ impl LlamaChatModel {
             decode_ms,
             first_token_ms: first_token_ms.unwrap_or(0.0),
             total_ms: t_start.elapsed().as_secs_f64() * 1000.0,
+            stopped_by_limit,
         };
         Ok((out, stats))
     }
@@ -421,8 +500,21 @@ impl LlamaChatModel {
         user: &str,
         context: &[String],
     ) -> Result<(String, GenStats), String> {
-        let prompt = self.chat_prompt(user, context);
-        self.bench_turn(&prompt)
+        self.bench_messages(&chat_messages(user, context), &GenOptions::default())
+    }
+
+    /// Ход по полному списку сообщений OpenAI API (system/user/assistant):
+    /// шаблон применяется ко всем ролям, лимиты — из `gen`.
+    pub fn bench_messages(
+        &mut self,
+        messages: &[(String, String)],
+        gen: &GenOptions,
+    ) -> Result<(String, GenStats), String> {
+        let prompt = self.chat_prompt_messages(messages);
+        let (bytes, stats) = self
+            .generate_stream_stats_with(&prompt, gen, &mut |_| {})
+            .map_err(|(e, _)| e)?;
+        Ok((finish_text(bytes), stats))
     }
 
     /// Формат промпта, которым реально отвечает чат. Показывается в
@@ -440,26 +532,30 @@ impl LlamaChatModel {
     /// детерминированный Вопрос/Ответ, если шаблона нет либо он не
     /// применился (неизвестный Jinja, NUL в тексте и т.п.).
     pub fn chat_prompt(&self, user: &str, context: &[String]) -> String {
+        self.chat_prompt_messages(&chat_messages(user, context))
+    }
+
+    /// Промпт по полному списку сообщений OpenAI API: шаблон получает
+    /// все роли (system/user/assistant), а не только последний вопрос.
+    pub fn chat_prompt_messages(&self, messages: &[(String, String)]) -> String {
         if let Some(tmpl) = &self.chat_template {
-            if let Some(prompt) = self.apply_chat_template(tmpl, user, context) {
+            if let Some(prompt) = self.apply_chat_template(tmpl, messages) {
                 return prompt;
             }
         }
-        build_prompt(user, context)
+        fallback_messages(messages)
     }
 
     fn apply_chat_template(
         &self,
         tmpl: &LlamaChatTemplate,
-        user: &str,
-        context: &[String],
+        messages: &[(String, String)],
     ) -> Option<String> {
-        let system = LlamaChatMessage::new("system".to_string(), CHAT_SYSTEM.to_string()).ok()?;
-        let user_msg =
-            LlamaChatMessage::new("user".to_string(), chat_user_content(user, context)).ok()?;
-        self.model
-            .apply_chat_template(tmpl, &[system, user_msg], true)
-            .ok()
+        let msgs: Vec<LlamaChatMessage> = messages
+            .iter()
+            .map(|(role, content)| LlamaChatMessage::new(role.clone(), content.clone()).ok())
+            .collect::<Option<Vec<_>>>()?;
+        self.model.apply_chat_template(tmpl, &msgs, true).ok()
     }
 }
 
@@ -495,6 +591,14 @@ fn template_usable(model: &LlamaModel, tmpl: &LlamaChatTemplate) -> bool {
     model.apply_chat_template(tmpl, &[system, user], true).is_ok()
 }
 
+/// Сообщения для одного хода чата (system-рамка + user с памятью).
+fn chat_messages(user: &str, context: &[String]) -> Vec<(String, String)> {
+    vec![
+        ("system".to_string(), CHAT_SYSTEM.to_string()),
+        ("user".to_string(), chat_user_content(user, context)),
+    ]
+}
+
 /// Содержимое user-сообщения для chat-template: память (если есть) и
 /// вопрос. В отличие от `build_prompt` без служебных «Вопрос:/Ответ:»:
 /// роли уже заданы шаблоном, и модель не должна их продолжать.
@@ -510,6 +614,47 @@ fn chat_user_content(user: &str, context: &[String]) -> String {
         s.push('\n');
     }
     s.push_str(&short(user, 240));
+    s
+}
+
+/// Запасной промпт для полного списка сообщений (нет chat-template):
+/// system → «Инструкция», история ролей → строки, последний user →
+/// «Вопрос». Служебные маркеры остаются, поэтому stop-хелперы работают.
+fn fallback_messages(messages: &[(String, String)]) -> String {
+    let mut s = String::new();
+    let system: Vec<&str> = messages
+        .iter()
+        .filter(|(role, _)| role == "system")
+        .map(|(_, content)| content.as_str())
+        .collect();
+    if !system.is_empty() {
+        s.push_str("Инструкция: ");
+        s.push_str(&short(&system.join("\n"), 512));
+        s.push_str("\n\n");
+    }
+    let last_user = messages.iter().rposition(|(role, _)| role == "user");
+    for (i, (role, content)) in messages.iter().enumerate() {
+        if role == "system" || Some(i) == last_user {
+            continue;
+        }
+        s.push_str(if role == "assistant" {
+            "Ассистент: "
+        } else {
+            "Пользователь: "
+        });
+        s.push_str(&short(content, 480));
+        s.push('\n');
+    }
+    let question = last_user
+        .map(|i| messages[i].1.as_str())
+        .or_else(|| messages.last().map(|(_, content)| content.as_str()))
+        .unwrap_or("");
+    if !s.is_empty() && !s.ends_with("\n\n") {
+        s.push('\n');
+    }
+    s.push_str("Вопрос: ");
+    s.push_str(&short(question, 512));
+    s.push_str("\nОтвет:");
     s
 }
 
@@ -873,6 +1018,36 @@ mod tests {
     // не обрезается, регистровые варианты ловятся, а частичный маркер
     // придерживается и не уходит в поток половинкой.
     // -----------------------------------------------------------------
+
+    #[test]
+    fn stop_pos_with_finds_requested_stop() {
+        let stops = vec!["###".to_string(), "КОНЕЦ".to_string()];
+        assert_eq!(stop_pos_with(b"abc###def", &stops), Some(3));
+        assert_eq!(stop_pos_with("abcКОНЕЦ".as_bytes(), &stops), Some(3));
+        assert_eq!(stop_pos_with(b"abc", &stops), None);
+        // хвост-префикс запрошенной строки придерживается
+        assert_eq!(stop_holdback_with(b"abc##", &stops), 2);
+        assert_eq!(stop_holdback_with(b"abc", &stops), 0);
+        // пустая стоп-строка не должна обнулять весь ответ
+        assert_eq!(stop_pos_with(b"abc", &["".to_string()]), None);
+        assert_eq!(stop_holdback_with(b"abc", &["".to_string()]), 0);
+    }
+
+    #[test]
+    fn fallback_messages_keeps_roles_and_last_question() {
+        let msgs = vec![
+            ("system".to_string(), "Отвечай кратко.".to_string()),
+            ("user".to_string(), "Первый".to_string()),
+            ("assistant".to_string(), "Ответ".to_string()),
+            ("user".to_string(), "Второй".to_string()),
+        ];
+        let p = fallback_messages(&msgs);
+        assert!(p.contains("Инструкция: Отвечай кратко."), "{p}");
+        assert!(p.contains("Пользователь: Первый"), "{p}");
+        assert!(p.contains("Ассистент: Ответ"), "{p}");
+        assert!(p.ends_with("Вопрос: Второй\nОтвет:"), "{p}");
+        assert_eq!(p.matches("Вопрос: Второй").count(), 1);
+    }
 
     #[test]
     fn stop_pos_finds_earliest_marker_any_case() {

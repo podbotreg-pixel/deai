@@ -1252,17 +1252,28 @@ Aider, OpenHands, IDE-плагины), подключается к DI-NET зам
 отвечает локально; сеть роя — только по явному согласию. Какие узлы и
 модели для этого нужны — [`docs/TARGET.md`](TARGET.md).
 
-- [ ] **v0 — loopback chat/completions (локальный GGUF или toy):**
-      отдельный бин/модуль `dinet-openai` (или `webchat --openai-api`),
-      слушает `127.0.0.1` (порт настраивается, по умолчанию 8787);
-      `GET /v1/models` — честный список: загруженный GGUF, toy-режим,
-      при наличии — разрешённые сетевые модели; `POST /v1/chat/completions`
-      без стрима: `model`, `messages`, `temperature`, `max_tokens`,
-      `stop`, `seed`, `stream=false`; ответ в формате OpenAI
-      (`id`, `object`, `created`, `choices[].message`, `usage`).
-      Ошибки — JSON `{"error":{...}}` с HTTP-кодами, без паники.
-      Никаких аккаунтов, биллинга и телеметрии; тело запроса/ответа не
-      логируется по умолчанию.
+- [x] **v0 — loopback chat/completions (локальный GGUF или toy)**
+      (2026-12-08): отдельный крейт/бин `dinet-openai` без внешних
+      зависимостей (std-only HTTP + рукописный JSON), слушает только
+      `127.0.0.1` (по умолчанию 8787); `GET /v1/models` и
+      `/v1/models/{id}` — честный список: `backend`, `prompt_mode`,
+      `network:"off"`; `POST /v1/chat/completions` без стрима:
+      `model`, `messages` (system/user/assistant), `max_tokens`/
+      `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`,
+      `stream=false`; ответ OpenAI-формы (`id`, `object`, `created`,
+      `choices[].message`, `finish_reason`, `usage`). Неподдержанное
+      отклоняется явно: `stream=true` (v1), `tools`/`functions`/роль
+      `tool` (v2), `n>1`, non-text `response_format`. Необязательный
+      bearer-токен, лимиты 64 КиБ заголовок / 1 МиБ тело, loopback-only
+      (отказ на `0.0.0.0`). Тело запроса/ответа не логируется, только
+      метод/путь/статус/длительность. `dinet-llama`: per-request
+      `GenOptions` и `bench_messages` (полный список ролей через
+      chat-template), один sampler `dist` — `seed` воспроизводим.
+      Живьём на Qwen2.5-1.5B Q4: «Столица Франции?» → `"Париж."`,
+      usage 28/4/32; `stop=["."]` → `"Париж"`; `max_tokens=1` → `"Ст"`,
+      `finish_reason=length`; без токена 401, чужая модель 404,
+      `stream`/`tools` 400. Тесты: 9 в `dinet-openai`, +2 в
+      `dinet-llama` (lib 18). Документация — `docs/OPENAI-API.md`.
 - [ ] **v1 — стриминг и код-режим:** `stream=true` → SSE
       `data: {...choices[].delta...}` + `data: [DONE]`; UTF-8 не режется
       (использовать тот же потоковый путь, что `/api/turn`); `stop` и

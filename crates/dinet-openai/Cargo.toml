@@ -1,0 +1,14 @@
+[package]
+name = "dinet-openai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI-совместимый loopback API для локальной модели DI-NET"
+
+[dependencies]
+dinet-chat = { path = "../dinet-chat" }
+dinet-llama = { path = "../dinet-llama" }
+
+[[bin]]
+name = "dinet-openai"
+path = "src/main.rs"

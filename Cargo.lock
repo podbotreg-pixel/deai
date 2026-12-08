@@ -771,6 +771,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinet-openai"
+version = "0.1.0"
+dependencies = [
+ "dinet-chat",
+ "dinet-llama",
+]
+
+[[package]]
 name = "dinet-p2p"
 version = "0.1.0"
 dependencies = [
