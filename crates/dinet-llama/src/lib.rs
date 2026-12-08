@@ -49,6 +49,59 @@ use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+/// Маркеры, на которых генерация обязана остановиться. Модель без
+/// chat-template часто продолжает промпт новым «Вопрос:/Ответ:/Human:»,
+/// выдумывая диалог; обрезаем это ещё в ядре, а не в UI. Все маркеры
+/// начинаются с перевода строки — поэтому удержание хвоста не может
+/// разрезать многобайтовый UTF-8 символ.
+const STOP_MARKERS: &[&str] = &[
+    "\nВопрос:",
+    "\nвопрос:",
+    "\nОтвет:",
+    "\nответ:",
+    "\nHuman:",
+    "\nhuman:",
+    "\nAssistant:",
+    "\nassistant:",
+    "\nПользователь:",
+    "\nпользователь:",
+];
+
+/// Позиция самого раннего полного стоп-маркера (байтовое сравнение).
+fn stop_pos(bytes: &[u8]) -> Option<usize> {
+    STOP_MARKERS
+        .iter()
+        .filter_map(|m| {
+            let m = m.as_bytes();
+            bytes.windows(m.len()).position(|w| w == m)
+        })
+        .min()
+}
+
+/// Длина самого длинного суффикса `bytes`, который является префиксом
+/// хотя бы одного стоп-маркера. Такой хвост нельзя отдавать наружу:
+/// следующий токен может завершить маркер, и тогда уже отправленный
+/// текст придётся «отзывать».
+fn stop_holdback(bytes: &[u8]) -> usize {
+    let max = STOP_MARKERS
+        .iter()
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(0);
+    let start = bytes.len().saturating_sub(max.saturating_sub(1));
+    let mut best = 0;
+    for i in start..bytes.len() {
+        let suffix = &bytes[i..];
+        if STOP_MARKERS
+            .iter()
+            .any(|m| m.as_bytes().starts_with(suffix))
+        {
+            best = best.max(suffix.len());
+        }
+    }
+    best
+}
+
 /// Настройки узла-модели llama.cpp.
 #[derive(Debug, Clone)]
 pub struct LlamaOptions {
@@ -259,6 +312,7 @@ impl LlamaChatModel {
             LlamaSampler::dist(seed()),
         ]);
         let mut out: Vec<u8> = Vec::new();
+        let mut emitted = 0usize;
         let mut generated_tokens = 0usize;
         let mut decode_ms = 0.0f64;
         let mut first_token_ms: Option<f64> = None;
@@ -268,18 +322,33 @@ impl LlamaChatModel {
             if token == eos {
                 break;
             }
-            // кусок этого токена наружу немедленно (UTF-8 может резаться
-            // между токенами — собирающий уровень доклеивает хвост)
             let piece = {
                 let vocab = self.model.vocab();
                 vocab.detokenize(&[token], false, false)
             };
             let printed = String::from_utf8_lossy(&piece).into_owned();
-            on(&piece);
             out.extend_from_slice(&piece);
             generated_tokens += 1;
             if first_token_ms.is_none() {
                 first_token_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
+            }
+            // Стоп-последовательность: модель начала новый выдуманный
+            // вопрос/роль. Обрезаем ДО маркера и прекращаем генерацию.
+            if let Some(p) = stop_pos(&out) {
+                debug_assert!(p >= emitted, "стоп-маркер не мог быть отдан");
+                out.truncate(p);
+                if emitted < out.len() {
+                    on(&out[emitted..]);
+                    emitted = out.len();
+                }
+                break;
+            }
+            // Хвост, который может стать началом маркера, придерживаем:
+            // потоковый получатель не должен увидеть полмаркера.
+            let safe_end = out.len() - stop_holdback(&out);
+            if safe_end > emitted {
+                on(&out[emitted..safe_end]);
+                emitted = safe_end;
             }
             {
                 let pos = prompt_tokens.len() as i32 + step as i32;
@@ -292,6 +361,10 @@ impl LlamaChatModel {
             ctx.decode(&mut batch)
                 .map_err(|e| (format!("decode-step: {e}"), printed.clone()))?;
             decode_ms += t_decode.elapsed().as_secs_f64() * 1000.0;
+        }
+        // Обычный конец (EOS/лимит): отдаём придержанный хвост.
+        if emitted < out.len() {
+            on(&out[emitted..]);
         }
         let stats = GenStats {
             prompt_tokens: prompt_tokens.len(),
@@ -609,7 +682,9 @@ mod tests {
         };
         let mut m = LlamaChatModel::load(
             Path::new(&path),
-            LlamaOptions { max_tokens: 8, ..LlamaOptions::default() },
+            // temp=0: два прогона обязаны совпасть, иначе сравнение
+            // стрима с целым ответом ловит разный сэмплинг, а не баг
+            LlamaOptions { max_tokens: 8, temp: 0.0, ..LlamaOptions::default() },
         )
         .expect("GGUF загружается llama.cpp");
         let mut plain = m.respond("Скажи: привет", &[]);
@@ -631,6 +706,85 @@ mod tests {
             "стрим ≠ целике"
         );
         plain.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // Стоп-последовательности: без модели. Проверяют, что обычный текст
+    // не обрезается, регистровые варианты ловятся, а частичный маркер
+    // придерживается и не уходит в поток половинкой.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn stop_pos_finds_earliest_marker_any_case() {
+        assert_eq!(stop_pos("a\nВопрос: дальше".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nвопрос: дальше".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nОтвет: дальше".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nответ: дальше".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nHuman: hi".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nhuman: hi".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nAssistant: hi".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nassistant: hi".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nПользователь: hi".as_bytes()), Some(1));
+        assert_eq!(stop_pos("a\nпользователь: hi".as_bytes()), Some(1));
+        // самый ранний из нескольких, а не первый найденный по списку
+        assert_eq!(
+            stop_pos("a\nAssistant: x\nВопрос: y".as_bytes()),
+            Some(1)
+        );
+        assert_eq!(stop_pos("aa\nОтвет: x\nВопрос: y".as_bytes()), Some(2));
+    }
+
+    #[test]
+    fn stop_pos_ignores_markers_mid_line_and_plain_text() {
+        assert_eq!(stop_pos("Просто ответ без ролей.".as_bytes()), None);
+        // маркер без перевода строки — это часть обычного текста
+        assert_eq!(stop_pos("Вопрос: это вопрос".as_bytes()), None);
+        assert_eq!(stop_pos("строка\nвопрос без двоеточия".as_bytes()), None);
+        assert_eq!(stop_pos(b""), None);
+    }
+
+    #[test]
+    fn stop_holdback_keeps_only_marker_prefixes() {
+        // полный маркер уже ловится stop_pos, но суффикс-префикс держим
+        assert_eq!(stop_holdback("a\n".as_bytes()), 1);
+        assert_eq!(stop_holdback("a\nВ".as_bytes()), "\nВ".len());
+        assert_eq!(stop_holdback("a\nВоп".as_bytes()), "\nВоп".len());
+        assert_eq!(stop_holdback("a\nВопрос".as_bytes()), "\nВопрос".len());
+        assert_eq!(stop_holdback("a\nHuma".as_bytes()), "\nHuma".len());
+        // обычный текст и начало строки без маркера — не держим
+        assert_eq!(stop_holdback("обычный ответ".as_bytes()), 0);
+        assert_eq!(stop_holdback("обычный текст\n".as_bytes()), 1);
+        assert_eq!(stop_holdback("строка\nи ещё".as_bytes()), 0);
+        assert_eq!(stop_holdback(b""), 0);
+        // не-маркерный хвост после реального текста
+        assert_eq!(stop_holdback("Вопрос: это не маркер".as_bytes()), 0);
+    }
+
+    #[test]
+    fn stop_holdback_never_splits_utf8_and_marker_can_complete() {
+        // «Вопрос» — многобайтовый UTF-8: удержание меряется в байтах,
+        // но границы маркеров всегда совпадают с границами символов.
+        let mut stream = Vec::new();
+        let mut emitted = 0usize;
+        let mut stopped = false;
+        for piece in ["Отве", "т.\n", "Воп", "рос", ": но"] {
+            stream.extend_from_slice(piece.as_bytes());
+            if let Some(p) = stop_pos(&stream) {
+                assert!(p >= emitted, "маркер начался в уже отданной части");
+                stream.truncate(p);
+                stopped = true;
+                break;
+            }
+            let safe_end = stream.len() - stop_holdback(&stream);
+            if safe_end > emitted {
+                // поток отдаёт только целые UTF-8 куски
+                assert!(std::str::from_utf8(&stream[emitted..safe_end]).is_ok());
+                emitted = safe_end;
+            }
+        }
+        assert!(stopped, "маркер должен собраться");
+        assert_eq!(String::from_utf8_lossy(&stream), "Ответ.");
+        assert_eq!(emitted, "Ответ.".len(), "отдан ровно безопасный префикс");
     }
 
     // -----------------------------------------------------------------

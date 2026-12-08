@@ -559,8 +559,9 @@ design partners, один-два убедительных сценария и д
 - [x] Публичный eval baseline + model card v0 (`eval-baseline`, toy/RAG/swarm, `MODEL_CARD.md`).
 - [x] Локальный latency/throughput baseline llama.cpp (`llm-bench`, `docs/LLM-BENCH.md`).
 - [x] Rule-based quality smoke GGUF (`llm-quality`, `docs/LLM-QUALITY.md`):
-  9 задач без сети; 3B — 9/9, 1.5B — 7/9 (clean 3/9), 135M — 0/9.
-  Это не бенчмарк; найденный разрыв в остановке генерации — следующий фикс.
+  9 задач без сети; после stop-фикса 3B — 9/9, 1.5B — 7/9 (clean 7/9,
+  было 3/9), 135M — 0/9. Это не бенчмарк; честное «не знаю» у 1.5B и
+  следование инструкции у 135M остаются разрывами.
 - [x] Android: реальный GGUF в приложении (SAF → llama.cpp, путь переживает
   force-stop; smoke на эмуляторе — 0.1–0.3 с загрузка / 0.4–2 с ход).
   Телефонный замер и внутренняя бета — ещё нет.
