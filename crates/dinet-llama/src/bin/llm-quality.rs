@@ -16,8 +16,10 @@
 //! - `instruction` — выполняет ли простую инструкцию (одно слово, список).
 //!
 //! Генерация детерминированная (`temp=0`), сеть не используется, модель и
-//! ответы остаются на машине. RAG-поиск здесь не измеряется: контекст
-//! подаётся напрямую (retrieval есть в `eval-baseline`).
+//! ответы остаются на машине. Промпт строится тем же путём, что и чат:
+//! chat-template из GGUF (Qwen/SmolLM2 — ChatML), с откатом на формат
+//! «Вопрос/Ответ», если шаблона нет. RAG-поиск здесь не измеряется:
+//! контекст подаётся напрямую (retrieval есть в `eval-baseline`).
 //!
 //! Ограничения: 9 задач, механические правила, один язык (русский) и
 //! маленькие модели. Числа нельзя выдавать за качество модели в целом.
@@ -27,7 +29,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dinet_crypto::Sha256;
-use dinet_llama::{build_prompt, LlamaChatModel, LlamaOptions};
+use dinet_llama::{LlamaChatModel, LlamaOptions};
 
 const SCHEMA: &str = "dinet-llm-quality/v0";
 const DEFAULT_THREADS: usize = 2;
@@ -297,6 +299,8 @@ struct Report {
     threads: usize,
     max_tokens: usize,
     ctx: u32,
+    /// Формат промпта, которым реально отвечала модель.
+    prompt_mode: &'static str,
     load_ms: f64,
     tasks: Vec<TaskReport>,
 }
@@ -339,6 +343,7 @@ impl Report {
             "  \"options\": {{\"ctx_len\": {}, \"max_tokens\": {}, \"temp\": 0.0, \"threads\": {}}},\n",
             self.ctx, self.max_tokens, self.threads
         ));
+        s.push_str(&format!("  \"prompt_mode\": {},\n", json_str(self.prompt_mode)));
         s.push_str(&format!("  \"load_ms\": {:.3},\n", self.load_ms));
         s.push_str("  \"tasks\": [\n");
         for (i, t) in self.tasks.iter().enumerate() {
@@ -405,6 +410,7 @@ impl Report {
             self.threads
         ));
         s.push_str(&format!("host : {cpu} ({})\n", self.host_arch));
+        s.push_str(&format!("prompt: {}\n", self.prompt_mode));
         s.push_str(&format!("load : {:.1} ms\n\n", self.load_ms));
 
         for t in &self.tasks {
@@ -507,15 +513,14 @@ fn run(args: &Args) -> Result<(), String> {
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     // Прогрев: первый ход включает ленивые аллокации/страницы модели.
-    let warmup = build_prompt("Ответь одним словом: да или нет?", &[]);
-    let (_text, _stats) = model.bench_turn(&warmup)?;
+    let (_text, _stats) = model.bench_chat("Ответь одним словом: да или нет?", &[])?;
+    let prompt_mode = model.prompt_mode();
 
     let mut tasks = Vec::with_capacity(TASKS.len());
     for task in TASKS {
         let context: Vec<String> = task.context.iter().map(|s| (*s).to_string()).collect();
-        let prompt = build_prompt(task.question, &context);
         let t = Instant::now();
-        let (answer, stats) = model.bench_turn(&prompt)?;
+        let (answer, stats) = model.bench_chat(task.question, &context)?;
         let verdict = judge(task, &answer);
         tasks.push(TaskReport {
             id: task.id,
@@ -537,6 +542,7 @@ fn run(args: &Args) -> Result<(), String> {
         threads: args.threads,
         max_tokens: args.max_tokens,
         ctx: args.ctx,
+        prompt_mode,
         load_ms,
         tasks,
     };

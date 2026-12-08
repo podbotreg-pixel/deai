@@ -413,10 +413,11 @@ impl PhoneCore {
                     .and_then(|s| s.to_str())
                     .unwrap_or("model.gguf");
                 s.push_str(&format!(
-                    "GGUF: {name} · {:.1} МиБ · загрузка {:.0} мс · ходов {}",
+                    "GGUF: {name} · {:.1} МиБ · загрузка {:.0} мс · ходов {} · промпт {}",
                     llm.file_bytes as f64 / (1024.0 * 1024.0),
                     llm.load_ms,
-                    llm.turns
+                    llm.turns,
+                    llm.model.prompt_mode()
                 ));
             } else {
                 s.push_str("GGUF не загружен: работает toy-реплика роя и RAG.");

@@ -32,9 +32,10 @@
 //! webchat остаётся на ToyChatModel (микроязык роя), файл подложит
 //! настоящий GGUF (например, SmolLM-135M-Instruct Q4 / Qwen3-30M Q4).
 //!
-//! Отвечает жадной (temp задан) генерацией на промпте с RAG-контекстом:
-//! `Вопрос: ...\nПамять:\n- факт\n- факт\nОтвет:` — детерминированный
-//! формат, чтобы кормить в обычный ход чата без chat-template сюрпризов.
+//! Отвечает генерацией на chat-template из GGUF (ChatML у Qwen/SmolLM2):
+//! system-рамка + user с RAG-контекстом, затем `assistant`. Если шаблона
+//! в модели нет или он не применился — откат на детерминированный
+//! `Память:\n- факт\n\nВопрос: ...\nОтвет:`.
 
 pub use dinet_chat::ChatModel;
 pub use llama_cpp_2::model::LlamaLoraAdapter;
@@ -44,14 +45,16 @@ pub use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::params::LlamaPoolingType;
 use llama_cpp_2::llama_batch::LlamaBatch;
+use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-/// Маркеры, на которых генерация обязана остановиться. Модель без
-/// chat-template часто продолжает промпт новым «Вопрос:/Ответ:/Human:»,
-/// выдумывая диалог; обрезаем это ещё в ядре, а не в UI. Все маркеры
+/// Маркеры, на которых генерация обязана остановиться. Даже с
+/// chat-template модель иногда продолжает промпт новым
+/// «Вопрос:/Ответ:/Human:», выдумывая диалог; обрезаем это ещё в ядре,
+/// а не в UI. Все маркеры
 /// начинаются с перевода строки — поэтому удержание хвоста не может
 /// разрезать многобайтовый UTF-8 символ.
 const STOP_MARKERS: &[&str] = &[
@@ -142,6 +145,20 @@ impl Default for LlamaOptions {
     }
 }
 
+/// Текст из накопленных байт: незавершённый UTF-8-хвост (лимит токенов
+/// оборвал многобайтовый символ) отбрасывается, а не роняет ход.
+fn finish_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+}
+
 /// Proof для llama.cpp: backend инициализируется РОВНО ОДИН РАЗ за процесс
 /// (Drop у `LlamaBackend` освобождает глобальный бэкенд, поэтому
 /// рассыпать отдельные экземпляры нельзя) — единственный экземпляр живёт
@@ -184,6 +201,9 @@ pub struct LlamaChatModel {
     opts: LlamaOptions,
     /// горячий LoRA-adapter (train-cpp): (mtime применимости, адаптер)
     hot: Option<(std::time::SystemTime, LlamaLoraAdapter)>,
+    /// chat-template из GGUF; `None` — модель без шаблона, формат
+    /// «Вопрос/Ответ» остаётся запасным.
+    chat_template: Option<LlamaChatTemplate>,
 }
 
 impl LlamaChatModel {
@@ -195,7 +215,15 @@ impl LlamaChatModel {
         let backend = llama_backend()?;
         let model = LlamaModel::load_from_file(&backend, path, &LlamaModelParams::default())
             .map_err(|e| format!("llama-load: {e}"))?;
-        Ok(LlamaChatModel { backend, model, opts, hot: None })
+        // Шаблон — часть GGUF; его отсутствие не ошибка: чат остаётся
+        // работоспособным на детерминированном формате Вопрос/Ответ.
+        // Применимость проверяем сразу, чтобы prompt_mode не обещал
+        // chat-template, который потом молча откатится.
+        let chat_template = model
+            .chat_template(None)
+            .ok()
+            .filter(|tmpl| template_usable(&model, tmpl));
+        Ok(LlamaChatModel { backend, model, opts, hot: None, chat_template })
     }
 
     /// Полный ход генерации (prompt → сэмплинг → детокенизация).
@@ -203,7 +231,7 @@ impl LlamaChatModel {
         let pieces = self
             .generate_stream(prompt, &mut |_| {})
             .map_err(|(e, _)| e)?;
-        String::from_utf8(pieces).map_err(|e| format!("utf8: {e}"))
+        Ok(finish_text(pieces))
     }
 
     /// Сырое дополнение промпта БЕЗ обёртки «Вопрос:/Ответ:» — точка
@@ -383,14 +411,62 @@ impl LlamaChatModel {
         let (bytes, stats) = self
             .generate_stream_stats(prompt, &mut |_| {})
             .map_err(|(e, _)| e)?;
-        let text = String::from_utf8(bytes).map_err(|e| format!("utf8: {e}"))?;
-        Ok((text, stats))
+        Ok((finish_text(bytes), stats))
+    }
+
+    /// Тот же ход и статистика, но промпт строится как у чата:
+    /// chat-template из GGUF с откатом на Вопрос/Ответ.
+    pub fn bench_chat(
+        &mut self,
+        user: &str,
+        context: &[String],
+    ) -> Result<(String, GenStats), String> {
+        let prompt = self.chat_prompt(user, context);
+        self.bench_turn(&prompt)
+    }
+
+    /// Формат промпта, которым реально отвечает чат. Показывается в
+    /// статусе/отчёте, чтобы «GGUF отвечает» не смешивалось с догадками
+    /// о том, был ли применён chat-template.
+    pub fn prompt_mode(&self) -> &'static str {
+        if self.chat_template.is_some() {
+            "chat-template(GGUF)"
+        } else {
+            "вопрос-ответ"
+        }
+    }
+
+    /// Промпт хода: chat-template модели (Qwen/SmolLM2 — ChatML) или
+    /// детерминированный Вопрос/Ответ, если шаблона нет либо он не
+    /// применился (неизвестный Jinja, NUL в тексте и т.п.).
+    pub fn chat_prompt(&self, user: &str, context: &[String]) -> String {
+        if let Some(tmpl) = &self.chat_template {
+            if let Some(prompt) = self.apply_chat_template(tmpl, user, context) {
+                return prompt;
+            }
+        }
+        build_prompt(user, context)
+    }
+
+    fn apply_chat_template(
+        &self,
+        tmpl: &LlamaChatTemplate,
+        user: &str,
+        context: &[String],
+    ) -> Option<String> {
+        let system = LlamaChatMessage::new("system".to_string(), CHAT_SYSTEM.to_string()).ok()?;
+        let user_msg =
+            LlamaChatMessage::new("user".to_string(), chat_user_content(user, context)).ok()?;
+        self.model
+            .apply_chat_template(tmpl, &[system, user_msg], true)
+            .ok()
     }
 }
 
 impl ChatModel for LlamaChatModel {
     fn respond(&mut self, user: &str, context: &[String]) -> String {
-        self.generate(&build_prompt(user, context)).unwrap_or_else(|e| {
+        let prompt = self.chat_prompt(user, context);
+        self.generate(&prompt).unwrap_or_else(|e| {
             format!("(llama.cpp: {e})")
         })
     }
@@ -400,7 +476,45 @@ impl ChatModel for LlamaChatModel {
     }
 }
 
-/// Формат промпта (детерминированный, без chat-шаблонов — точный формат).
+/// Системная рамка для chat-template: короткая, без обещаний и без
+/// требования «только память» — иначе модель отказывается отвечать на
+/// общие вопросы (столицы, арифметика).
+const CHAT_SYSTEM: &str =
+    "Ты — локальный помощник DI-NET. Отвечай кратко и по делу; \
+     не выдумывай факты, если не уверен — честно скажи об этом.";
+
+/// Шаблон из GGUF действительно применим этим llama.cpp (Jinja бывает
+/// новее движка). Проверка на фиктивном ходе — один раз при загрузке.
+fn template_usable(model: &LlamaModel, tmpl: &LlamaChatTemplate) -> bool {
+    let Ok(system) = LlamaChatMessage::new("system".to_string(), CHAT_SYSTEM.to_string()) else {
+        return false;
+    };
+    let Ok(user) = LlamaChatMessage::new("user".to_string(), "проверка".to_string()) else {
+        return false;
+    };
+    model.apply_chat_template(tmpl, &[system, user], true).is_ok()
+}
+
+/// Содержимое user-сообщения для chat-template: память (если есть) и
+/// вопрос. В отличие от `build_prompt` без служебных «Вопрос:/Ответ:»:
+/// роли уже заданы шаблоном, и модель не должна их продолжать.
+fn chat_user_content(user: &str, context: &[String]) -> String {
+    let mut s = String::new();
+    if !context.is_empty() {
+        s.push_str("Память:\n");
+        for fact in context.iter().take(4) {
+            s.push_str("- ");
+            s.push_str(&short(fact, 96));
+            s.push('\n');
+        }
+        s.push('\n');
+    }
+    s.push_str(&short(user, 240));
+    s
+}
+
+/// Запасной формат промпта (детерминированный, без chat-шаблонов):
+/// используется, если в GGUF нет шаблона или он не применился.
 pub fn build_prompt(user: &str, context: &[String]) -> String {
     let mut s = String::new();
     if !context.is_empty() {
@@ -619,7 +733,8 @@ impl LlamaChatModel {
                         let _ = reply.send(StreamMsg::Tok(format!("(llama.cpp: {e})").into_bytes()));
                         Ok(())
                     } else if let Some(m) = model.as_mut() {
-                        m.generate_stream(&build_prompt(&user, &context), &mut |piece| {
+                        let prompt = m.chat_prompt(&user, &context);
+                        m.generate_stream(&prompt, &mut |piece| {
                             let _ = reply.send(StreamMsg::Tok(piece.to_vec()));
                         })
                         .map(|_| ())
@@ -706,6 +821,51 @@ mod tests {
             "стрим ≠ целике"
         );
         plain.clear();
+    }
+
+    // -----------------------------------------------------------------
+    // Chat-template: без модели проверяется только содержимое user-хода;
+    // сам шаблон применяет llama.cpp, поэтому наличие/отсутствие шаблона
+    // и откат проверяются gated-тестом на реальной GGUF.
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn finish_text_drops_incomplete_utf8_tail() {
+        assert_eq!(finish_text("ответ".as_bytes().to_vec()), "ответ");
+        let mut bytes = "ответ".as_bytes().to_vec();
+        bytes.truncate(bytes.len() - 1); // оборванный последний символ
+        assert_eq!(finish_text(bytes), "отве");
+    }
+
+    #[test]
+    fn chat_user_content_keeps_memory_and_question() {
+        let with = chat_user_content("Какой код?", &["Код — OPAL-741.".to_string()]);
+        assert!(with.starts_with("Память:\n- Код — OPAL-741.\n\n"), "{with}");
+        assert!(with.ends_with("Какой код?"), "{with}");
+        assert_eq!(chat_user_content("2+2?", &[]), "2+2?");
+    }
+
+    #[test]
+    fn chat_template_is_used_when_present_gated_by_env() {
+        let Some(path) = std::env::var("DI_NET_GGUF").ok() else {
+            return;
+        };
+        let m = LlamaChatModel::load(
+            Path::new(&path),
+            LlamaOptions { max_tokens: 8, temp: 0.0, ..LlamaOptions::default() },
+        )
+        .expect("GGUF загружается llama.cpp");
+        let prompt = m.chat_prompt("привет", &[]);
+        assert!(prompt.contains("привет"));
+        if m.chat_template.is_some() {
+            assert_eq!(m.prompt_mode(), "chat-template(GGUF)");
+            // шаблон обязан отличаться от запасного формата, иначе он
+            // молча не применился и качество измеряет не тот путь
+            assert_ne!(prompt, build_prompt("привет", &[]));
+        } else {
+            assert_eq!(m.prompt_mode(), "вопрос-ответ");
+            assert_eq!(prompt, build_prompt("привет", &[]));
+        }
     }
 
     // -----------------------------------------------------------------

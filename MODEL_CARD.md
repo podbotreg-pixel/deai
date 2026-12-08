@@ -46,7 +46,8 @@ masked secure-agg, reveal-скрининга (Krum/норм-полоса/PoT-lit
 - production-сценарии, безопасность, медицина, юридические решения;
 - оценка настоящей llama.cpp/GGUF-модели (скорость — отдельно в
   [`docs/LLM-BENCH.md`](docs/LLM-BENCH.md), качество — в rule-based smoke
-  [`docs/LLM-QUALITY.md`](docs/LLM-QUALITY.md); toy-карточка к ним
+  [`docs/LLM-QUALITY.md`](docs/LLM-QUALITY.md), цели сети —
+  [`docs/TARGET.md`](docs/TARGET.md); toy-карточка к ним
   не относится);
 - заявления о сильной дифференциальной приватности.
 
@@ -157,7 +158,8 @@ JSON-схема: `dinet-eval-baseline/v0`; поля `toy`, `rag`, `swarm`,
 4. **Качество llama.cpp измеряется отдельно и неполно.** Настоящая модель
    подключается флагом `--features llama`; скорость — в
    [`docs/LLM-BENCH.md`](docs/LLM-BENCH.md), качество — в rule-based smoke
-   [`docs/LLM-QUALITY.md`](docs/LLM-QUALITY.md) (9 задач, не бенчмарк).
+   [`docs/LLM-QUALITY.md`](docs/LLM-QUALITY.md) (9 задач, не бенчмарк),
+   цели сети — в [`docs/TARGET.md`](docs/TARGET.md).
    Полноценного judge/human-eval, safety-eval и mobile-замера пока нет.
    Эти числа не входят в toy-baseline и не меняют его метрики.
 5. **Сетевой прогон маленький.** 6 узлов, 4 эры и 1 Byzantine — smoke
