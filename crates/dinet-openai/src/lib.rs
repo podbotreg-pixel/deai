@@ -1,12 +1,13 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v0).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v1).
 //!
-//! v0: `GET /v1/models`, `POST /v1/chat/completions` без стриминга,
-//! `GET /health`. Сервер слушает только loopback, аккаунтов/биллинга/
-//! телеметрии нет; тело запроса и ответа не логируется.
+//! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
+//! SSE-стриминг), `POST /v1/completions` (сырой промпт, FIM через
+//! `suffix`, стриминг), `GET /health`. Сервер слушает только loopback,
+//! аккаунтов/биллинга/телеметрии нет; тело запроса и ответа не логируется.
 //!
-//! Это не полная реализация OpenAI API: v1 добавит SSE и FIM, v2 —
-//! tools/согласие на сеть, v3 — embeddings. Неподдержанные поля
-//! (`stream=true`, `tools`, `n>1`) отклоняются явно, а не игнорируются.
+//! Это не полная реализация OpenAI API: tools/сеть — v2, embeddings — v3.
+//! Неподдержанное (`tools`, `n>1`, `suffix` без FIM-токенов) отклоняется
+//! явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
 use dinet_llama::{GenOptions, GenStats, LlamaChatModel};
@@ -89,6 +90,116 @@ impl Backend {
             Backend::Llama(m) => m.bench_messages(messages, gen),
         }
     }
+
+    /// Есть ли у модели FIM-токены (prefix/suffix/middle).
+    pub fn fim_supported(&self) -> bool {
+        match self {
+            Backend::Toy(_) => false,
+            Backend::Llama(m) => m.fim_supported(),
+        }
+    }
+
+    /// Сырой completion по готовому промпту, без chat-template.
+    /// Нужен `/v1/completions` и FIM.
+    pub fn complete_prompt(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+    ) -> Result<(String, GenStats), String> {
+        match self {
+            Backend::Toy(m) => {
+                let mut text = m.respond(prompt, &[]);
+                if let Some(p) = first_stop(&text, &gen.stop) {
+                    text.truncate(p);
+                }
+                let prompt_tokens = words(prompt);
+                let completion_tokens = words(&text);
+                Ok((
+                    text,
+                    GenStats {
+                        prompt_tokens,
+                        generated_tokens: completion_tokens,
+                        ..GenStats::default()
+                    },
+                ))
+            }
+            Backend::Llama(m) => m.bench_prompt(prompt, gen),
+        }
+    }
+
+    /// FIM-completion: `<|fim_prefix|>…<|fim_suffix|>…<|fim_middle|>`.
+    /// `Err`, если у модели нет FIM-токенов — вызывающий отдаёт 400.
+    pub fn complete_fim(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        gen: &GenOptions,
+    ) -> Result<(String, GenStats), String> {
+        match self {
+            Backend::Toy(_) => Err("suffix не поддержан: у toy-режима нет FIM".to_string()),
+            Backend::Llama(m) => {
+                let prompt = m
+                    .fim_prompt(prefix, suffix)
+                    .ok_or_else(|| "suffix не поддержан этой моделью: нет FIM-токенов".to_string())?;
+                m.bench_prompt(&prompt, gen)
+            }
+        }
+    }
+
+    /// Потоковый ход по сообщениям: куски — уже валидный UTF-8.
+    pub fn stream_messages(
+        &mut self,
+        messages: &[(String, String)],
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        match self {
+            Backend::Llama(m) => return m.stream_messages(messages, gen, on),
+            Backend::Toy(_) => {}
+        }
+        let (text, stats) = self.complete(messages, gen)?;
+        if !text.is_empty() {
+            on(&text);
+        }
+        Ok(stats)
+    }
+
+    /// Потоковый сырой completion.
+    pub fn stream_prompt(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        match self {
+            Backend::Llama(m) => return m.stream_prompt(prompt, gen, on),
+            Backend::Toy(_) => {}
+        }
+        let (text, stats) = self.complete_prompt(prompt, gen)?;
+        if !text.is_empty() {
+            on(&text);
+        }
+        Ok(stats)
+    }
+
+    /// Потоковый FIM-completion; ошибка — до первого куска.
+    pub fn stream_fim(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        match self {
+            Backend::Toy(_) => Err("suffix не поддержан: у toy-режима нет FIM".to_string()),
+            Backend::Llama(m) => {
+                let prompt = m
+                    .fim_prompt(prefix, suffix)
+                    .ok_or_else(|| "suffix не поддержан этой моделью: нет FIM-токенов".to_string())?;
+                m.stream_prompt(&prompt, gen, on)
+            }
+        }
+    }
 }
 
 fn first_stop(text: &str, stops: &[String]) -> Option<usize> {
@@ -126,6 +237,19 @@ pub struct Shared {
     counter: AtomicU64,
 }
 
+/// Ответ на запрос: готовый JSON либо план SSE-потока.
+pub enum Reply {
+    Json(Response),
+    Sse(SseReply),
+}
+
+/// Что именно стримить. Форма запроса уже проверена, поэтому ошибки
+/// (400/404) уходят обычным JSON до открытия SSE-потока.
+pub enum SseReply {
+    Chat(ChatRequest),
+    Completion(CompletionRequest),
+}
+
 impl Shared {
     pub fn new(backend: Backend, cfg: Config) -> Arc<Self> {
         Arc::new(Shared {
@@ -155,50 +279,75 @@ impl Shared {
         scheme.eq_ignore_ascii_case("bearer") && token_eq(got.as_bytes(), expected.as_bytes())
     }
 
+    fn next_id(&self, prefix: &str) -> String {
+        format!(
+            "{prefix}-{}-{}",
+            self.created,
+            self.counter.fetch_add(1, Ordering::Relaxed) + 1
+        )
+    }
+
+    /// Проверка `model`: None — использовать загруженную; чужой id — 404.
+    fn model_mismatch(&self, model: &Option<String>) -> Option<Response> {
+        match model {
+            Some(m) if m != &self.cfg.model_name => Some(Response::error(
+                404,
+                &format!(
+                    "модель {m:?} не найдена; доступна {:?}",
+                    self.cfg.model_name
+                ),
+                "invalid_request_error",
+                Some("model_not_found"),
+            )),
+            _ => None,
+        }
+    }
+
     /// Обработчик запроса: чистый (без сокета), поэтому тестируется
     /// на toy-бэкенде без модели и сети.
-    pub fn handle(&self, req: &Request) -> Response {
+    pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
-            return Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v0\",\
+            return Reply::Json(Response::ok(format!(
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v1\",\
                  \"model\":{},\"network\":\"off\"}}",
                 json_str(&self.cfg.model_name)
-            ));
+            )));
         }
         if !self.authorized(req) {
-            return Response::error(
+            return Reply::Json(Response::error(
                 401,
                 "неверный или отсутствующий bearer-токен",
                 "invalid_request_error",
                 Some("invalid_api_key"),
-            );
+            ));
         }
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/v1/models") => Response::ok(format!(
+            ("GET", "/v1/models") => Reply::Json(Response::ok(format!(
                 "{{\"object\":\"list\",\"data\":[{}]}}",
                 self.model_json()
-            )),
+            ))),
             ("GET", path) if path.starts_with("/v1/models/") => {
                 let id = &path["/v1/models/".len()..];
                 if id == self.cfg.model_name {
-                    Response::ok(self.model_json())
+                    Reply::Json(Response::ok(self.model_json()))
                 } else {
-                    Response::error(
+                    Reply::Json(Response::error(
                         404,
                         &format!("модель {id:?} не найдена"),
                         "invalid_request_error",
                         Some("model_not_found"),
-                    )
+                    ))
                 }
             }
             ("POST", "/v1/chat/completions") => self.chat(req),
-            (_, path) if path.starts_with("/v1/") => Response::error(
+            ("POST", "/v1/completions") => self.completions(req),
+            (_, path) if path.starts_with("/v1/") => Reply::Json(Response::error(
                 404,
                 &format!("неизвестный маршрут: {path}"),
                 "invalid_request_error",
                 None,
-            ),
-            _ => Response::error(404, "не найдено", "invalid_request_error", None),
+            )),
+            _ => Reply::Json(Response::error(404, "не найдено", "invalid_request_error", None)),
         }
     }
 
@@ -217,45 +366,34 @@ impl Shared {
         )
     }
 
-    fn chat(&self, req: &Request) -> Response {
+    fn chat(&self, req: &Request) -> Reply {
         let parsed = match parse_chat_request(&req.body, self.cfg.max_tokens_cap) {
             Ok(p) => p,
             Err(e) => {
-                return Response::error(400, &e, "invalid_request_error", None);
+                return Reply::Json(Response::error(400, &e, "invalid_request_error", None));
             }
         };
-        if let Some(model) = &parsed.model {
-            if model != &self.cfg.model_name {
-                return Response::error(
-                    404,
-                    &format!(
-                        "модель {model:?} не найдена; доступна {:?}",
-                        self.cfg.model_name
-                    ),
-                    "invalid_request_error",
-                    Some("model_not_found"),
-                );
-            }
+        if let Some(resp) = self.model_mismatch(&parsed.model) {
+            return Reply::Json(resp);
+        }
+        if parsed.stream {
+            return Reply::Sse(SseReply::Chat(parsed));
         }
         let (text, stats) = {
             let mut backend = self.lock_backend();
             match backend.complete(&parsed.messages, &parsed.gen) {
                 Ok(v) => v,
                 Err(e) => {
-                    return Response::error(500, &e, "server_error", None);
+                    return Reply::Json(Response::error(500, &e, "server_error", None));
                 }
             }
         };
         let finish = if stats.stopped_by_limit { "length" } else { "stop" };
         let created = now_unix();
-        let id = format!(
-            "chatcmpl-{}-{}",
-            self.created,
-            self.counter.fetch_add(1, Ordering::Relaxed) + 1
-        );
+        let id = self.next_id("chatcmpl");
         let prompt = stats.prompt_tokens;
         let completion = stats.generated_tokens;
-        Response::ok(format!(
+        Reply::Json(Response::ok(format!(
             "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\
              \"model\":{},\"choices\":[{{\"index\":0,\"message\":\
              {{\"role\":\"assistant\",\"content\":{}}},\
@@ -269,8 +407,231 @@ impl Shared {
             prompt,
             completion,
             prompt + completion
-        ))
+        )))
     }
+
+    fn completions(&self, req: &Request) -> Reply {
+        let parsed = match parse_completion_request(&req.body, self.cfg.max_tokens_cap) {
+            Ok(p) => p,
+            Err(e) => {
+                return Reply::Json(Response::error(400, &e, "invalid_request_error", None));
+            }
+        };
+        if let Some(resp) = self.model_mismatch(&parsed.model) {
+            return Reply::Json(resp);
+        }
+        if parsed.suffix.is_some() && !self.lock_backend().fim_supported() {
+            return Reply::Json(Response::error(
+                400,
+                "suffix не поддержан этой моделью: нет FIM-токенов \
+                 (<|fim_prefix|>/<|fim_suffix|>/<|fim_middle|>)",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+            ));
+        }
+        if parsed.stream {
+            return Reply::Sse(SseReply::Completion(parsed));
+        }
+        let (text, stats) = {
+            let mut backend = self.lock_backend();
+            let result = match &parsed.suffix {
+                Some(suffix) => backend.complete_fim(&parsed.prompt, suffix, &parsed.gen),
+                None => backend.complete_prompt(&parsed.prompt, &parsed.gen),
+            };
+            match result {
+                Ok(v) => v,
+                Err(e) => {
+                    return Reply::Json(Response::error(500, &e, "server_error", None));
+                }
+            }
+        };
+        let finish = if stats.stopped_by_limit { "length" } else { "stop" };
+        let created = now_unix();
+        let id = self.next_id("cmpl");
+        let prompt = stats.prompt_tokens;
+        let completion = stats.generated_tokens;
+        Reply::Json(Response::ok(format!(
+            "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\
+             \"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\
+             \"logprobs\":null,\"finish_reason\":{}}}],\"usage\":\
+             {{\"prompt_tokens\":{},\"completion_tokens\":{},\
+             \"total_tokens\":{}}}}}",
+            json_str(&id),
+            created,
+            json_str(&self.cfg.model_name),
+            json_str(&text),
+            json_str(finish),
+            prompt,
+            completion,
+            prompt + completion
+        )))
+    }
+
+    /// Записать SSE-поток в сокет (или в Vec<u8> в тестах). Заголовки
+    /// пишет вызывающий: к этому моменту ошибки формы уже отсеяны.
+    pub fn stream(&self, plan: SseReply, out: &mut dyn Write) -> std::io::Result<()> {
+        match plan {
+            SseReply::Chat(parsed) => self.stream_chat(parsed, out),
+            SseReply::Completion(parsed) => self.stream_completion(parsed, out),
+        }
+    }
+
+    fn stream_chat(
+        &self,
+        parsed: ChatRequest,
+        out: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        let created = now_unix();
+        let id = self.next_id("chatcmpl");
+        let model = json_str(&self.cfg.model_name);
+        let chunk = |delta: &str, finish: &str| {
+            format!(
+                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\
+                 \"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\
+                 \"finish_reason\":{}}}]}}",
+                json_str(&id),
+                created,
+                model,
+                delta,
+                finish
+            )
+        };
+        sse_data(out, &chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null"))?;
+        let mut write_err: Option<std::io::Error> = None;
+        let mut emit = |piece: &str| {
+            if write_err.is_some() {
+                return;
+            }
+            let delta = format!("{{\"content\":{}}}", json_str(piece));
+            if let Err(e) = sse_data(out, &chunk(&delta, "null")) {
+                write_err = Some(e);
+            }
+        };
+        let result = {
+            let mut backend = self.lock_backend();
+            backend.stream_messages(&parsed.messages, &parsed.gen, &mut emit)
+        };
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+        match result {
+            Ok(stats) => {
+                let finish = if stats.stopped_by_limit { "length" } else { "stop" };
+                sse_data(out, &chunk("{}", &json_str(finish)))?;
+                if parsed.include_usage {
+                    let usage = usage_json(
+                        "chat.completion.chunk",
+                        &id,
+                        created,
+                        &self.cfg.model_name,
+                        &stats,
+                    );
+                    sse_data(out, &usage)?;
+                }
+            }
+            Err(e) => {
+                // Голова уже ушла: статус не меняем, отдаём SSE-ошибку.
+                sse_data(out, &sse_error(&e, "server_error"))?;
+            }
+        }
+        sse_data(out, "[DONE]")?;
+        out.flush()
+    }
+
+    fn stream_completion(
+        &self,
+        parsed: CompletionRequest,
+        out: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        let created = now_unix();
+        let id = self.next_id("cmpl");
+        let model = json_str(&self.cfg.model_name);
+        let chunk = |text: &str, finish: &str| {
+            format!(
+                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\
+                 \"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\
+                 \"logprobs\":null,\"finish_reason\":{}}}]}}",
+                json_str(&id),
+                created,
+                model,
+                json_str(text),
+                finish
+            )
+        };
+        let mut write_err: Option<std::io::Error> = None;
+        let mut emit = |piece: &str| {
+            if write_err.is_some() {
+                return;
+            }
+            if let Err(e) = sse_data(out, &chunk(piece, "null")) {
+                write_err = Some(e);
+            }
+        };
+        let result = {
+            let mut backend = self.lock_backend();
+            match &parsed.suffix {
+                Some(suffix) => {
+                    backend.stream_fim(&parsed.prompt, suffix, &parsed.gen, &mut emit)
+                }
+                None => backend.stream_prompt(&parsed.prompt, &parsed.gen, &mut emit),
+            }
+        };
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+        match result {
+            Ok(stats) => {
+                let finish = if stats.stopped_by_limit { "length" } else { "stop" };
+                sse_data(out, &chunk("", &json_str(finish)))?;
+                if parsed.include_usage {
+                    let usage = usage_json(
+                        "text_completion",
+                        &id,
+                        created,
+                        &self.cfg.model_name,
+                        &stats,
+                    );
+                    sse_data(out, &usage)?;
+                }
+            }
+            Err(e) => {
+                sse_data(out, &sse_error(&e, "server_error"))?;
+            }
+        }
+        sse_data(out, "[DONE]")?;
+        out.flush()
+    }
+}
+
+fn sse_data(out: &mut dyn Write, data: &str) -> std::io::Result<()> {
+    out.write_all(b"data: ")?;
+    out.write_all(data.as_bytes())?;
+    out.write_all(b"\n\n")?;
+    out.flush()
+}
+
+fn sse_error(message: &str, kind: &str) -> String {
+    format!(
+        "{{\"error\":{{\"message\":{},\"type\":{},\"param\":null,\"code\":null}}}}",
+        json_str(message),
+        json_str(kind)
+    )
+}
+
+fn usage_json(object: &str, id: &str, created: u64, model: &str, stats: &GenStats) -> String {
+    let total = stats.prompt_tokens + stats.generated_tokens;
+    format!(
+        "{{\"id\":{},\"object\":{},\"created\":{},\"model\":{},\
+         \"choices\":[],\"usage\":{{\"prompt_tokens\":{},\
+         \"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        json_str(id),
+        json_str(object),
+        created,
+        json_str(model),
+        stats.prompt_tokens,
+        stats.generated_tokens,
+        total
+    )
 }
 
 fn token_eq(a: &[u8], b: &[u8]) -> bool {
@@ -352,7 +713,7 @@ impl ReadError {
 }
 
 /// Прочитать один HTTP-запрос: заголовок до CRLFCRLF, затем тело по
-/// Content-Length. Chunked не поддержан в v0 и отклоняется явно.
+/// Content-Length. Chunked не поддержан в v1 и отклоняется явно.
 fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
     let mut head = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
@@ -401,7 +762,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, ReadError> {
     }) {
         return Err(ReadError::new(
             400,
-            "chunked body не поддержан в v0; используйте Content-Length",
+            "chunked body не поддержан в v1; используйте Content-Length",
         ));
     }
     let content_len = headers
@@ -430,31 +791,65 @@ pub fn serve(listener: TcpListener, shared: Arc<Shared>) -> std::io::Result<()> 
                 let shared = Arc::clone(&shared);
                 std::thread::spawn(move || {
                     let started = Instant::now();
-                    let response = match read_request(&mut stream) {
+                    let reply = match read_request(&mut stream) {
                         Ok(req) => {
-                            let response = shared.handle(&req);
-                            eprintln!(
-                                "[openai] {} {} -> {} ({:.0} ms)",
-                                req.method,
-                                req.path,
-                                response.status,
-                                started.elapsed().as_secs_f64() * 1000.0
-                            );
-                            response
+                            let reply = shared.handle(&req);
+                            match &reply {
+                                Reply::Json(response) => eprintln!(
+                                    "[openai] {} {} -> {} ({:.0} ms)",
+                                    req.method,
+                                    req.path,
+                                    response.status,
+                                    started.elapsed().as_secs_f64() * 1000.0
+                                ),
+                                Reply::Sse(_) => eprintln!(
+                                    "[openai] {} {} -> 200 SSE",
+                                    req.method, req.path
+                                ),
+                            }
+                            reply
                         }
                         Err(e) => {
                             let status = e.status;
                             eprintln!("[openai] bad request -> {status}");
-                            e.response()
+                            Reply::Json(e.response())
                         }
                     };
-                    let _ = write_response(&mut stream, &response);
+                    match reply {
+                        Reply::Json(response) => {
+                            let _ = write_response(&mut stream, &response);
+                        }
+                        Reply::Sse(plan) => {
+                            if let Err(e) = write_sse_head(&mut stream) {
+                                eprintln!("[openai] SSE head: {e}");
+                                return;
+                            }
+                            match shared.stream(plan, &mut stream) {
+                                Ok(()) => eprintln!(
+                                    "[openai] SSE завершён ({:.0} ms)",
+                                    started.elapsed().as_secs_f64() * 1000.0
+                                ),
+                                Err(e) => eprintln!("[openai] SSE оборван: {e}"),
+                            }
+                        }
+                    }
                 });
             }
             Err(e) => eprintln!("[openai] accept: {e}"),
         }
     }
     Ok(())
+}
+
+fn write_sse_head(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\n\
+          Content-Type: text/event-stream; charset=utf-8\r\n\
+          Cache-Control: no-cache\r\n\
+          Connection: close\r\n\
+          X-Accel-Buffering: no\r\n\r\n",
+    )?;
+    stream.flush()
 }
 
 fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
@@ -484,14 +879,14 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Разрешить только loopback: v0 не выходит в сеть и не ждёт consent.
+/// Разрешить только loopback: API не выходит в сеть и не ждёт consent.
 pub fn validate_listen(addr: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = addr
         .parse()
         .map_err(|e| format!("адрес {addr:?}: {e}"))?;
     if !addr.ip().is_loopback() {
         return Err(format!(
-            "v0 слушает только loopback, а не {}; сеть — по согласию в v2",
+            "API слушает только loopback, а не {}; сеть — по согласию в v2",
             addr.ip()
         ));
     }
@@ -798,41 +1193,53 @@ fn json_str(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct ChatRequest {
+pub struct ChatRequest {
     model: Option<String>,
     messages: Vec<(String, String)>,
     gen: GenOptions,
+    stream: bool,
+    include_usage: bool,
 }
 
-fn parse_chat_request(body: &[u8], max_tokens_cap: usize) -> Result<ChatRequest, String> {
-    let text = std::str::from_utf8(body).map_err(|e| format!("тело не UTF-8: {e}"))?;
-    let root = parse_json(text)?;
-    if !matches!(root, Json::Object(_)) {
-        return Err("тело должно быть JSON-объектом".to_string());
-    }
-    if root.get("stream").and_then(Json::as_bool).unwrap_or(false) {
-        return Err("stream=true не поддержан в v0; передайте stream=false (SSE — v1)".to_string());
-    }
+#[derive(Debug)]
+pub struct CompletionRequest {
+    model: Option<String>,
+    prompt: String,
+    suffix: Option<String>,
+    gen: GenOptions,
+    stream: bool,
+    include_usage: bool,
+}
+
+/// Поля, общие для `/v1/chat/completions` и `/v1/completions`.
+struct CommonRequest {
+    model: Option<String>,
+    gen: GenOptions,
+    stream: bool,
+    include_usage: bool,
+}
+
+fn parse_common(root: &Json, max_tokens_cap: usize) -> Result<CommonRequest, String> {
     if let Some(tools) = root.get("tools") {
         if tools.as_array().is_none_or(|a| !a.is_empty()) {
-            return Err("tools не поддержаны в v0 (агентский слой — v2)".to_string());
+            return Err("tools не поддержаны в v1 (агентский слой — v2)".to_string());
         }
     }
     if let Some(functions) = root.get("functions") {
         if functions.as_array().is_none_or(|a| !a.is_empty()) {
-            return Err("functions не поддержаны в v0 (агентский слой — v2)".to_string());
+            return Err("functions не поддержаны в v1 (агентский слой — v2)".to_string());
         }
     }
     if let Some(n) = root.get("n").and_then(as_u64) {
         if n != 1 {
-            return Err(format!("n={n} не поддержано в v0: только один вариант"));
+            return Err(format!("n={n} не поддержано в v1: только один вариант"));
         }
     }
     if let Some(rf) = root.get("response_format") {
         let kind = rf.get("type").and_then(Json::as_str).unwrap_or("text");
         if kind != "text" {
             return Err(format!(
-                "response_format={kind:?} не поддержан в v0; доступен text"
+                "response_format={kind:?} не поддержан в v1; доступен text"
             ));
         }
     }
@@ -842,33 +1249,22 @@ fn parse_chat_request(body: &[u8], max_tokens_cap: usize) -> Result<ChatRequest,
         Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(_) => return Err("model должен быть непустой строкой".to_string()),
     };
-    let messages_json = root
-        .get("messages")
-        .and_then(Json::as_array)
-        .ok_or_else(|| "messages: нужен непустой массив".to_string())?;
-    if messages_json.is_empty() {
-        return Err("messages: нужен непустой массив".to_string());
-    }
-    let mut messages = Vec::with_capacity(messages_json.len());
-    for (i, m) in messages_json.iter().enumerate() {
-        let role = m
-            .get("role")
-            .and_then(Json::as_str)
-            .ok_or_else(|| format!("messages[{i}].role: нужна строка"))?;
-        if !matches!(role, "system" | "user" | "assistant") {
-            return Err(format!(
-                "messages[{i}].role={role:?} не поддержана в v0 (system/user/assistant)"
-            ));
-        }
-        let content = m
-            .get("content")
-            .and_then(Json::as_str)
-            .ok_or_else(|| format!("messages[{i}].content: нужна строка"))?;
-        messages.push((role.to_string(), content.to_string()));
-    }
-    if !messages.iter().any(|(role, _)| role == "user") {
-        return Err("messages: нужен хотя бы один user-ход".to_string());
-    }
+    let stream = match root.get("stream") {
+        None | Some(Json::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "stream: нужно true или false".to_string())?,
+    };
+    let include_usage = match root.get("stream_options") {
+        None | Some(Json::Null) => false,
+        Some(v) if matches!(v, Json::Object(_)) => match v.get("include_usage") {
+            None | Some(Json::Null) => false,
+            Some(b) => b
+                .as_bool()
+                .ok_or_else(|| "stream_options.include_usage: нужно true или false".to_string())?,
+        },
+        Some(_) => return Err("stream_options: нужен объект".to_string()),
+    };
 
     let max_tokens = match root
         .get("max_tokens")
@@ -945,10 +1341,94 @@ fn parse_chat_request(body: &[u8], max_tokens_cap: usize) -> Result<ChatRequest,
         }
     }
 
-    Ok(ChatRequest {
+    Ok(CommonRequest {
         model,
-        messages,
         gen: GenOptions { max_tokens, temp, top_p, seed, stop },
+        stream,
+        include_usage,
+    })
+}
+
+fn parse_chat_request(body: &[u8], max_tokens_cap: usize) -> Result<ChatRequest, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("тело не UTF-8: {e}"))?;
+    let root = parse_json(text)?;
+    if !matches!(root, Json::Object(_)) {
+        return Err("тело должно быть JSON-объектом".to_string());
+    }
+    let common = parse_common(&root, max_tokens_cap)?;
+    let messages_json = root
+        .get("messages")
+        .and_then(Json::as_array)
+        .ok_or_else(|| "messages: нужен непустой массив".to_string())?;
+    if messages_json.is_empty() {
+        return Err("messages: нужен непустой массив".to_string());
+    }
+    let mut messages = Vec::with_capacity(messages_json.len());
+    for (i, m) in messages_json.iter().enumerate() {
+        let role = m
+            .get("role")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("messages[{i}].role: нужна строка"))?;
+        if !matches!(role, "system" | "user" | "assistant") {
+            return Err(format!(
+                "messages[{i}].role={role:?} не поддержана в v1 (system/user/assistant)"
+            ));
+        }
+        let content = m
+            .get("content")
+            .and_then(Json::as_str)
+            .ok_or_else(|| format!("messages[{i}].content: нужна строка"))?;
+        messages.push((role.to_string(), content.to_string()));
+    }
+    if !messages.iter().any(|(role, _)| role == "user") {
+        return Err("messages: нужен хотя бы один user-ход".to_string());
+    }
+
+    Ok(ChatRequest {
+        model: common.model,
+        messages,
+        gen: common.gen,
+        stream: common.stream,
+        include_usage: common.include_usage,
+    })
+}
+
+fn parse_completion_request(
+    body: &[u8],
+    max_tokens_cap: usize,
+) -> Result<CompletionRequest, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("тело не UTF-8: {e}"))?;
+    let root = parse_json(text)?;
+    if !matches!(root, Json::Object(_)) {
+        return Err("тело должно быть JSON-объектом".to_string());
+    }
+    let common = parse_common(&root, max_tokens_cap)?;
+    let prompt = match root.get("prompt") {
+        Some(Json::String(s)) if !s.is_empty() => s.clone(),
+        Some(Json::String(_)) => return Err("prompt: нужна непустая строка".to_string()),
+        Some(Json::Array(_)) => {
+            return Err("prompt: в v1 поддержана одна строка, не массив".to_string())
+        }
+        None | Some(Json::Null) => return Err("prompt: нужна строка".to_string()),
+        Some(_) => return Err("prompt: нужна строка".to_string()),
+    };
+    if prompt.chars().count() > 32_768 {
+        return Err("prompt: длиннее 32 768 символов".to_string());
+    }
+    let suffix = match root.get("suffix") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) if s.is_empty() => None,
+        Some(Json::String(s)) => Some(s.clone()),
+        Some(_) => return Err("suffix: нужна строка".to_string()),
+    };
+
+    Ok(CompletionRequest {
+        model: common.model,
+        prompt,
+        suffix,
+        gen: common.gen,
+        stream: common.stream,
+        include_usage: common.include_usage,
     })
 }
 
@@ -987,6 +1467,22 @@ mod tests {
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
+    }
+
+    fn json_reply(reply: Reply) -> Response {
+        match reply {
+            Reply::Json(r) => r,
+            Reply::Sse(_) => panic!("ожидался JSON, получен SSE"),
+        }
+    }
+
+    fn collect_sse(shared: &Shared, reply: Reply) -> String {
+        let Reply::Sse(plan) = reply else {
+            panic!("ожидался SSE");
+        };
+        let mut out = Vec::new();
+        shared.stream(plan, &mut out).expect("SSE без ошибок записи");
+        String::from_utf8(out).expect("SSE — валидный UTF-8")
     }
 
     #[test]
@@ -1047,7 +1543,6 @@ mod tests {
         let base = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
         assert!(parse_chat_request(base.as_bytes(), 64).is_ok());
         for (needle, body) in [
-            ("stream", r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#),
             ("tools", r#"{"tools":[{"type":"function"}],"messages":[{"role":"user","content":"hi"}]}"#),
             ("n", r#"{"n":2,"messages":[{"role":"user","content":"hi"}]}"#),
             ("response_format", r#"{"response_format":{"type":"json_object"},"messages":[{"role":"user","content":"hi"}]}"#),
@@ -1057,6 +1552,9 @@ mod tests {
             ("role", r#"{"messages":[{"role":"tool","content":"hi"}]}"#),
             ("user-ход", r#"{"messages":[{"role":"system","content":"hi"}]}"#),
             ("stop", r#"{"stop":["a","b","c","d","e"],"messages":[{"role":"user","content":"hi"}]}"#),
+            ("stream", r#"{"stream":"yes","messages":[{"role":"user","content":"hi"}]}"#),
+            ("stream_options", r#"{"stream_options":5,"messages":[{"role":"user","content":"hi"}]}"#),
+            ("include_usage", r#"{"stream_options":{"include_usage":"yes"},"messages":[{"role":"user","content":"hi"}]}"#),
         ] {
             let err = parse_chat_request(body.as_bytes(), 64).expect_err(body);
             assert!(err.contains(needle), "{needle}: {err}");
@@ -1066,9 +1564,47 @@ mod tests {
     }
 
     #[test]
+    fn chat_request_accepts_stream_and_stream_options() {
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],
+            "stream":true,"stream_options":{"include_usage":true}}"#;
+        let p = parse_chat_request(body.as_bytes(), 64).expect("valid");
+        assert!(p.stream);
+        assert!(p.include_usage);
+        let no_usage = r#"{"messages":[{"role":"user","content":"hi"}],
+            "stream":true,"stream_options":{}}"#;
+        assert!(!parse_chat_request(no_usage.as_bytes(), 64).unwrap().include_usage);
+        let off = r#"{"messages":[{"role":"user","content":"hi"}],"stream":false}"#;
+        assert!(!parse_chat_request(off.as_bytes(), 64).unwrap().stream);
+    }
+
+    #[test]
+    fn completion_request_accepts_prompt_and_suffix() {
+        let body = r#"{"model":"toy-v0","prompt":"def add(a, b):\n    ",
+            "suffix":"\n    return c","max_tokens":16,"temperature":0,
+            "stream":true,"stream_options":{"include_usage":true}}"#;
+        let p = parse_completion_request(body.as_bytes(), 64).expect("valid");
+        assert_eq!(p.model.as_deref(), Some("toy-v0"));
+        assert_eq!(p.prompt, "def add(a, b):\n    ");
+        assert_eq!(p.suffix.as_deref(), Some("\n    return c"));
+        assert_eq!(p.gen.max_tokens, Some(16));
+        assert!(p.stream && p.include_usage);
+
+        for (needle, body) in [
+            ("prompt", r#"{"prompt":["a","b"]}"#),
+            ("prompt", r#"{"prompt":""}"#),
+            ("prompt", r#"{"prompt":123}"#),
+            ("suffix", r#"{"prompt":"x","suffix":5}"#),
+            ("tools", r#"{"prompt":"x","tools":[{"type":"function"}]}"#),
+        ] {
+            let err = parse_completion_request(body.as_bytes(), 64).expect_err(body);
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
     fn models_endpoint_is_honest_and_auth_works() {
         let shared = toy();
-        let list = shared.handle(&req("GET", "/v1/models", ""));
+        let list = json_reply(shared.handle(&req("GET", "/v1/models", "")));
         assert_eq!(list.status, 200);
         assert!(list.body.contains("\"id\":\"toy-v0\""), "{}", list.body);
         assert!(list.body.contains("\"backend\":\"toy\""), "{}", list.body);
@@ -1082,50 +1618,128 @@ mod tests {
                 max_tokens_cap: 64,
             },
         );
-        assert_eq!(locked.handle(&req("GET", "/v1/models", "")).status, 401);
-        assert_eq!(locked.handle(&req("GET", "/health", "")).status, 200);
+        assert_eq!(json_reply(locked.handle(&req("GET", "/v1/models", ""))).status, 401);
+        assert_eq!(json_reply(locked.handle(&req("GET", "/health", ""))).status, 200);
         let mut ok = req("GET", "/v1/models", "");
         ok.headers
             .push(("authorization".to_string(), "Bearer secret".to_string()));
-        assert_eq!(locked.handle(&ok).status, 200);
+        assert_eq!(json_reply(locked.handle(&ok)).status, 200);
         let mut bad = req("GET", "/v1/models", "");
         bad.headers
             .push(("authorization".to_string(), "Bearer wrong".to_string()));
-        assert_eq!(locked.handle(&bad).status, 401);
+        assert_eq!(json_reply(locked.handle(&bad)).status, 401);
     }
 
     #[test]
     fn chat_endpoint_returns_openai_shape() {
         let shared = toy();
         let body = r#"{"model":"toy-v0","messages":[{"role":"user","content":"привет"}],"temperature":0,"max_tokens":16}"#;
-        let r = shared.handle(&req("POST", "/v1/chat/completions", body));
+        let r = json_reply(shared.handle(&req("POST", "/v1/chat/completions", body)));
         assert_eq!(r.status, 200, "{}", r.body);
         assert!(r.body.contains("\"object\":\"chat.completion\""), "{}", r.body);
         assert!(r.body.contains("\"role\":\"assistant\""), "{}", r.body);
         assert!(r.body.contains("\"finish_reason\":\"stop\""), "{}", r.body);
         assert!(r.body.contains("\"usage\":{"), "{}", r.body);
 
-        let missing = shared.handle(&req(
+        let missing = json_reply(shared.handle(&req(
             "POST",
             "/v1/chat/completions",
             r#"{"messages":[{"role":"user","content":"hi"}]}"#,
-        ));
+        )));
         assert_eq!(missing.status, 200, "model необязателен");
 
-        let wrong = shared.handle(&req(
+        let wrong = json_reply(shared.handle(&req(
             "POST",
             "/v1/chat/completions",
             r#"{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}"#,
-        ));
+        )));
         assert_eq!(wrong.status, 404);
+    }
+
+    #[test]
+    fn completions_endpoint_returns_text_completion() {
+        let shared = toy();
+        let body = r#"{"model":"toy-v0","prompt":"привет","max_tokens":8}"#;
+        let r = json_reply(shared.handle(&req("POST", "/v1/completions", body)));
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body.contains("\"object\":\"text_completion\""), "{}", r.body);
+        assert!(r.body.contains("\"text\":\"Пока память"), "{}", r.body);
+        assert!(r.body.contains("\"finish_reason\":\"stop\""), "{}", r.body);
+        assert!(r.body.contains("\"usage\":{"), "{}", r.body);
+
+        let wrong = json_reply(shared.handle(&req(
+            "POST",
+            "/v1/completions",
+            r#"{"model":"gpt-4","prompt":"x"}"#,
+        )));
+        assert_eq!(wrong.status, 404);
+
+        let suffix = json_reply(shared.handle(&req(
+            "POST",
+            "/v1/completions",
+            r#"{"prompt":"fn f() {","suffix":"}"}"#,
+        )));
+        assert_eq!(suffix.status, 400, "{}", suffix.body);
+        assert!(suffix.body.contains("suffix"), "{}", suffix.body);
+    }
+
+    #[test]
+    fn chat_stream_emits_chunks_finish_and_done() {
+        let shared = toy();
+        let body = r#"{"model":"toy-v0","messages":[{"role":"user","content":"привет"}],
+            "stream":true,"stream_options":{"include_usage":true}}"#;
+        let sse = collect_sse(
+            &shared,
+            shared.handle(&req("POST", "/v1/chat/completions", body)),
+        );
+        assert!(sse.starts_with("data: {"), "{sse}");
+        assert!(sse.contains("\"object\":\"chat.completion.chunk\""), "{sse}");
+        assert!(sse.contains("\"role\":\"assistant\""), "{sse}");
+        assert!(sse.contains("\"content\":\"Из того, что я помню"), "{sse}");
+        assert!(sse.contains("\"finish_reason\":\"stop\""), "{sse}");
+        assert!(sse.contains("\"usage\":{"), "{sse}");
+        assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+        let role = sse.find("\"role\":\"assistant\"").unwrap();
+        let content = sse.find("\"content\":\"Из того, что я помню").unwrap();
+        let finish = sse.find("\"finish_reason\":\"stop\"").unwrap();
+        let usage = sse.find("\"usage\":{").unwrap();
+        let done = sse.find("data: [DONE]").unwrap();
+        assert!(
+            role < content && content < finish && finish < usage && usage < done,
+            "порядок SSE: {sse}"
+        );
+
+        let no_usage = r#"{"messages":[{"role":"user","content":"привет"}],"stream":true}"#;
+        let plain = collect_sse(
+            &shared,
+            shared.handle(&req("POST", "/v1/chat/completions", no_usage)),
+        );
+        assert!(!plain.contains("\"usage\":{"), "{plain}");
+        assert!(plain.contains("data: [DONE]"), "{plain}");
+    }
+
+    #[test]
+    fn completion_stream_emits_text_chunks_and_done() {
+        let shared = toy();
+        let body = r#"{"prompt":"привет","stream":true,
+            "stream_options":{"include_usage":true}}"#;
+        let sse = collect_sse(
+            &shared,
+            shared.handle(&req("POST", "/v1/completions", body)),
+        );
+        assert!(sse.contains("\"object\":\"text_completion\""), "{sse}");
+        assert!(sse.contains("\"text\":\"Пока память"), "{sse}");
+        assert!(sse.contains("\"usage\":{"), "{sse}");
+        assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
     }
 
     #[test]
     fn health_and_unknown_routes() {
         let shared = toy();
-        let health = shared.handle(&req("GET", "/health", ""));
+        let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        let unknown = shared.handle(&req("GET", "/v1/nope", ""));
+        assert!(health.body.contains("\"api\":\"v1\""), "{}", health.body);
+        let unknown = json_reply(shared.handle(&req("GET", "/v1/nope", "")));
         assert_eq!(unknown.status, 404);
         assert!(unknown.body.contains("неизвестный маршрут"), "{}", unknown.body);
     }

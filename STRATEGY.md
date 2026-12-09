@@ -575,11 +575,16 @@ design partners, один-два убедительных сценария и д
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.
-- [x] OpenAI-совместимый API v0 (`dinet-openai`, `docs/OPENAI-API.md`):
-  loopback `/v1/models` и `/v1/chat/completions` без стрима, необязательный
-  bearer-токен, per-request `max_tokens`/`temperature`/`top_p`/`seed`/`stop`;
-  живой curl на Qwen2.5-1.5B — «Париж.», `stop` и `max_tokens=1` работают.
-  Это локальный v0, не полная совместимость: SSE, tools и сеть — v1/v2.
+- [x] OpenAI-совместимый API v0/v1 (`dinet-openai`, `docs/OPENAI-API.md`):
+  loopback `/v1/models`; `/v1/chat/completions` без стрима и со SSE
+  (`stream_options.include_usage`, `[DONE]`); `/v1/completions` с сырым
+  промптом, `suffix`/FIM и стримом; bearer-токен, per-request
+  `max_tokens`/`temperature`/`top_p`/`seed`/`stop`. Живьём на
+  Qwen2.5-1.5B: чат и поток → «Париж», `stop`/`max_tokens` честные;
+  SmolLM2 без FIM-токенов → 400 на `suffix`; официальный Python SDK
+  OpenAI 3.66.0 прошёл чат, SSE, FIM и 404. FIM у 1.5B-Instruct —
+  механически верный, но модель повторяет функцию: это ограничение
+  модели, не API. Continue/Cline/Aider и tools/сеть — ещё нет.
 
 ### 31–60 дней: «Первый живой вклад»
 

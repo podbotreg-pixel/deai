@@ -64,9 +64,11 @@ smoke: Qwen2.5-3B — 9/9, 1.5B — 8/9, SmolLM2-135M — 2/9.
 AI-кодинг через OpenAI-совместимый API (локально, loopback, без аккаунта):
 `cargo run --release -p dinet-openai -- --model PATH.gguf`, затем base URL
 `http://127.0.0.1:8787/v1` и model id из `GET /v1/models`.
-v0: `/v1/models`, `/v1/chat/completions` без стрима, `stop`/`seed`/лимиты;
-SSE, tools и сетевой роутинг — следующие версии. Детали, curl-примеры и
-ограничения — [`docs/OPENAI-API.md`](docs/OPENAI-API.md).
+v1: `/v1/models`, `/v1/chat/completions` (stream → SSE,
+`stream_options.include_usage`), `/v1/completions` (stream, `suffix` → FIM,
+если модель умеет). Проверено официальным Python SDK OpenAI;
+tools и сетевой роутинг — v2, IDE-клиенты — следующий шаг. Детали,
+curl-примеры и ограничения — [`docs/OPENAI-API.md`](docs/OPENAI-API.md).
 
 ## Структура репозитория
 
@@ -98,9 +100,10 @@ crates/
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,
                       экспорт в adapter-GGUF
   dinet-llama/        llama.cpp (GGUF Q4): `LlamaChatModel` — тот же трейт `ChatModel`
-  dinet-openai/       M5 v0: OpenAI-совместимый API на loopback (`/v1/models`,
-                      `/v1/chat/completions`); std-only HTTP/JSON, без аккаунтов
-                      и сети; chat-template и per-request лимиты — как у чата
+  dinet-openai/       M5 v1: OpenAI-совместимый API на loopback (`/v1/models`,
+                      `/v1/chat/completions` со SSE, `/v1/completions` с FIM);
+                      std-only HTTP/JSON, без аккаунтов и сети; chat-template
+                      и per-request лимиты — как у чата
   dinet-agent/        M2-АГЕНТ (std-only): MCP-сервер (stdio NDJSON, спека 2025-06-18)
                       поверх FS-песочницы (jail) и CLI-allowlist; capability-токены
                       READ/WRITE/DESTRUCTIVE/NETWORK; undo-журнал; анти-фишинг
@@ -179,9 +182,10 @@ cargo run -p dinet-llama --bin llamachat -- /tmp/opencode/gemma270m.gguf "При
                              # LlamaChatModel реализует ТОТ ЖЕ трейт ChatModel, что и
                              # микроязыковая сеть роя (webchat/Qt-клиент подложит её флагом)
 cargo run --release -p dinet-openai -- --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-                             # M5 v0: OpenAI-совместимый API только на 127.0.0.1:8787;
-                             # /v1/models, /v1/chat/completions без стрима; без аккаунтов
-                             # и сети; base URL для IDE-клиентов — http://127.0.0.1:8787/v1
+                             # M5 v1: OpenAI-совместимый API только на 127.0.0.1:8787;
+                             # /v1/models, чат SSE и /v1/completions (stream, FIM suffix);
+                             # без аккаунтов и сети; base URL для IDE-клиентов —
+                             # http://127.0.0.1:8787/v1
 cargo run -p dinet-memory --bin memdemo -- ./dinet-mem
                              # REPL памяти: /remember | /ask | /forget | /stats
 # M3-ТЕЛЕФОН: то же ядро на Android (Compose UI, без аккаунтов — сборка целиком локальная):

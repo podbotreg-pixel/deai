@@ -214,10 +214,11 @@ SHA-256 моделей (полностью — в JSON):
 - Unit-тесты правил (без модели): `cargo test -p dinet-llama --bin
   llm-quality` — 12 тестов (grounded/unknown/instruction, нормализация,
   границы сегмента, аргументы, JSON-поля).
-- Unit-тесты lib (без модели): `cargo test -p dinet-llama --lib` — 18
-  тестов (stop-хелперы и стоп-строки запроса, user-сообщение
-  chat-template, откат сообщений без шаблона, незавершённый UTF-8,
-  probe-формы, zero-adapter).
+- Unit-тесты lib (без модели): `cargo test -p dinet-llama --lib` — 21
+  тест (stop-хелперы и стоп-строки запроса, user-сообщение
+  chat-template, откат сообщений без шаблона, незавершённый UTF-8 и
+  потоковый flush, FIM-маркеры gated на GGUF, probe-формы,
+  zero-adapter).
 
 Карточка toy-модели [`MODEL_CARD.md`](../MODEL_CARD.md) описывает другой
 полигон; эти числа к ней не относятся. Скорость — в

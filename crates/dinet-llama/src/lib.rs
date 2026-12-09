@@ -487,8 +487,18 @@ impl LlamaChatModel {
 
     /// Один замер хода для llm-bench: текст ответа + статистика.
     pub fn bench_turn(&mut self, prompt: &str) -> Result<(String, GenStats), String> {
+        self.bench_prompt(prompt, &GenOptions::default())
+    }
+
+    /// Тот же замер, но с переопределениями запроса: нужен
+    /// `/v1/completions` с FIM-промптом.
+    pub fn bench_prompt(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+    ) -> Result<(String, GenStats), String> {
         let (bytes, stats) = self
-            .generate_stream_stats(prompt, &mut |_| {})
+            .generate_stream_stats_with(prompt, gen, &mut |_| {})
             .map_err(|(e, _)| e)?;
         Ok((finish_text(bytes), stats))
     }
@@ -517,6 +527,50 @@ impl LlamaChatModel {
         Ok((finish_text(bytes), stats))
     }
 
+    /// Потоковый ход по сообщениям: куски отдаются по мере генерации,
+    /// уже проверенные на границы UTF-8 (незавершённый символ держится
+    /// до следующего куска, а оборванный в конце — отбрасывается, как
+    /// `finish_text`). Нужен SSE в OpenAI API.
+    pub fn stream_messages(
+        &mut self,
+        messages: &[(String, String)],
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        let prompt = self.chat_prompt_messages(messages);
+        self.stream_raw(&prompt, gen, on)
+    }
+
+    /// Потоковый сырой completion (без chat-template) — `/v1/completions`,
+    /// в том числе FIM-промпт из `fim_prompt`.
+    pub fn stream_prompt(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        self.stream_raw(prompt, gen, on)
+    }
+
+    fn stream_raw(
+        &mut self,
+        prompt: &str,
+        gen: &GenOptions,
+        on: &mut dyn FnMut(&str),
+    ) -> Result<GenStats, String> {
+        let mut pending: Vec<u8> = Vec::new();
+        let (_, stats) = self
+            .generate_stream_stats_with(prompt, gen, &mut |chunk| {
+                pending.extend_from_slice(chunk);
+                flush_utf8_prefix(&mut pending, on);
+            })
+            .map_err(|(e, _)| e)?;
+        // `pending` может содержать только недокрытый многобайтовый
+        // символ: генерация оборвалась лимитом. Отбрасываем его, чтобы
+        // SSE не получал битый UTF-8.
+        Ok(stats)
+    }
+
     /// Формат промпта, которым реально отвечает чат. Показывается в
     /// статусе/отчёте, чтобы «GGUF отвечает» не смешивалось с догадками
     /// о том, был ли применён chat-template.
@@ -526,6 +580,32 @@ impl LlamaChatModel {
         } else {
             "вопрос-ответ"
         }
+    }
+
+    /// Есть ли в словаре модели FIM-токены (prefix/suffix/middle).
+    /// Qwen2.5 — да, SmolLM2 — нет; без них `/v1/completions?` с
+    /// `suffix` честно отклоняется, а не отвечает наугад.
+    pub fn fim_supported(&self) -> bool {
+        let v = self.model.vocab();
+        v.fim_pre().0 >= 0 && v.fim_suf().0 >= 0 && v.fim_mid().0 >= 0
+    }
+
+    /// FIM-промпт для autocomplete: `<prefix>код<suffix>хвост<middle>`.
+    /// `None`, если модель не объявила FIM-токены.
+    pub fn fim_prompt(&self, prefix: &str, suffix: &str) -> Option<String> {
+        if !self.fim_supported() {
+            return None;
+        }
+        let v = self.model.vocab();
+        let piece = |t| String::from_utf8_lossy(&v.token_to_piece(t, true, None)).into_owned();
+        Some(format!(
+            "{}{}{}{}{}",
+            piece(v.fim_pre()),
+            prefix,
+            piece(v.fim_suf()),
+            suffix,
+            piece(v.fim_mid())
+        ))
     }
 
     /// Промпт хода: chat-template модели (Qwen/SmolLM2 — ChatML) или
@@ -785,26 +865,34 @@ pub struct LlamaWorkerBridge {
 
 /// Выдать из буфера ВАЛИДНЫЙ UTF-8-префикс (хвост ждёт доклейки).
 fn flush_utf8_prefix(pending: &mut Vec<u8>, on: &mut dyn FnMut(&str)) {
-    match std::str::from_utf8(pending) {
-        Ok(s) => {
-            on(s);
-            pending.clear();
-        }
-        Err(e) => {
-            let ok = e.valid_up_to();
-            if ok > 0 {
-                if let Ok(s) = std::str::from_utf8(&pending[..ok]) {
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                if !s.is_empty() {
                     on(s);
                 }
-                pending.drain(..ok);
+                pending.clear();
+                return;
             }
-            // недокрытый хвост может быть невалидным только посреди символа
-            if e.error_len().is_none() {
-                // многобайтовый символ оборвался — ждём доклейку
-            } else {
-                // битые байты не чинятся — отдаём lossy, чтобы не висло
-                let broken = pending.split_off(ok);
-                on(&String::from_utf8_lossy(&broken));
+            Err(e) => {
+                let ok = e.valid_up_to();
+                if ok > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..ok]) {
+                        on(s);
+                    }
+                    pending.drain(..ok);
+                    continue;
+                }
+                match e.error_len() {
+                    // многобайтовый символ оборвался — ждём доклейку
+                    None => return,
+                    // битые байты не чинятся — отдаём lossy, чтобы не висло
+                    Some(n) => {
+                        let broken: Vec<u8> =
+                            pending.drain(..n.min(pending.len())).collect();
+                        on(&String::from_utf8_lossy(&broken));
+                    }
+                }
             }
         }
     }
@@ -980,6 +1068,101 @@ mod tests {
         let mut bytes = "ответ".as_bytes().to_vec();
         bytes.truncate(bytes.len() - 1); // оборванный последний символ
         assert_eq!(finish_text(bytes), "отве");
+    }
+
+    #[test]
+    fn flush_utf8_prefix_holds_split_chars_and_replaces_broken_bytes() {
+        // «П» = D0 9F: первый байт приходит отдельно и не отдаётся.
+        let mut pending = Vec::new();
+        let mut got = String::new();
+        pending.push(0xD0);
+        flush_utf8_prefix(&mut pending, &mut |s| got.push_str(s));
+        assert!(got.is_empty(), "незавершённый символ отдан: {got:?}");
+        pending.push(0x9F);
+        flush_utf8_prefix(&mut pending, &mut |s| got.push_str(s));
+        assert_eq!(got, "П");
+        assert!(pending.is_empty());
+
+        // Битый байт не застревает: отдаётся lossy-заменой, текст идёт дальше.
+        got.clear();
+        pending.extend_from_slice(b"ok");
+        pending.push(0xFF);
+        pending.extend_from_slice(b"!");
+        flush_utf8_prefix(&mut pending, &mut |s| got.push_str(s));
+        assert_eq!(got, "ok\u{FFFD}!");
+        assert!(pending.is_empty());
+
+        // Пустой буфер не вызывает callback, целый кусок — ровно один раз.
+        let mut calls = 0;
+        flush_utf8_prefix(&mut pending, &mut |_| calls += 1);
+        assert_eq!(calls, 0);
+        pending.extend_from_slice("привет".as_bytes());
+        flush_utf8_prefix(&mut pending, &mut |s| {
+            calls += 1;
+            assert_eq!(s, "привет");
+        });
+        assert_eq!(calls, 1);
+    }
+
+    /// FIM-токены: Qwen2.5 их объявляет, SmolLM2 — нет. Тест не угадывает
+    /// модель: проверяет согласованность `fim_supported`/`fim_prompt`, а
+    /// при наличии токенов — порядок и реальные маркеры в промпте.
+    #[test]
+    fn fim_tokens_are_reported_honestly_gated_by_env() {
+        let Some(path) = std::env::var("DI_NET_GGUF").ok() else {
+            return;
+        };
+        let m = LlamaChatModel::load(Path::new(&path), LlamaOptions::default())
+            .expect("GGUF загружается llama.cpp");
+        if m.fim_supported() {
+            let p = m
+                .fim_prompt("fn add(a: i32, b: i32) -> i32 {\n    ", "\n}\n")
+                .expect("FIM-промпт при наличии токенов");
+            let pre = p.find("<|fim_prefix|>").expect("prefix-маркер");
+            let suf = p.find("<|fim_suffix|>").expect("suffix-маркер");
+            let mid = p.find("<|fim_middle|>").expect("middle-маркер");
+            assert!(pre < suf && suf < mid, "порядок FIM нарушен: {p}");
+            assert!(p.starts_with("<|fim_prefix|>"), "{p}");
+            assert!(p.contains("fn add"), "{p}");
+            assert!(p.contains("\n}\n"), "{p}");
+            // Важно: маркеры должны стать СПЕЦИАЛЬНЫМИ токенами, а не
+            // обычным текстом — иначе модель не увидит FIM-структуру.
+            let toks = m.model.vocab().tokenize(p.as_bytes(), true, true);
+            let v = m.model.vocab();
+            assert!(toks.contains(&v.fim_pre()), "fim_prefix не распознан");
+            assert!(toks.contains(&v.fim_suf()), "fim_suffix не распознан");
+            assert!(toks.contains(&v.fim_mid()), "fim_middle не распознан");
+        } else {
+            assert!(
+                m.fim_prompt("a", "b").is_none(),
+                "без FIM-токенов промпт не должен строиться"
+            );
+        }
+    }
+
+    /// Потоковый API для SSE отдаёт только целые UTF-8-куски.
+    #[test]
+    fn stream_messages_emits_valid_utf8_gated_by_env() {
+        let Some(path) = std::env::var("DI_NET_GGUF").ok() else {
+            return;
+        };
+        let mut m = LlamaChatModel::load(
+            Path::new(&path),
+            LlamaOptions { max_tokens: 8, temp: 0.0, ..LlamaOptions::default() },
+        )
+        .expect("GGUF загружается llama.cpp");
+        let mut pieces = Vec::new();
+        let stats = m
+            .stream_messages(
+                &[("user".to_string(), "Скажи: привет".to_string())],
+                &GenOptions::default(),
+                &mut |s| pieces.push(s.to_string()),
+            )
+            .expect("поток сообщений");
+        assert!(stats.generated_tokens > 0, "нет сгенерированных токенов");
+        let joined = pieces.concat();
+        assert!(!joined.trim().is_empty(), "пустой поток");
+        assert!(std::str::from_utf8(joined.as_bytes()).is_ok(), "{joined:?}");
     }
 
     #[test]

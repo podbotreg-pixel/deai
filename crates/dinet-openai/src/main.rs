@@ -45,7 +45,7 @@ impl Default for Args {
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v0 (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v1 (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -61,12 +61,15 @@ fn usage() -> &'static str {
        --token TOKEN       локальный bearer-токен (или DINET_OPENAI_TOKEN)\n\
        -h, --help          эта справка\n\
      \n\
+     Маршруты: GET /v1/models, POST /v1/chat/completions (stream=true — SSE),\n\
+     POST /v1/completions (stream, suffix/FIM — если модель умеет).\n\
+     \n\
      Пример:\n\
        dinet-openai --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf\n\
        curl http://127.0.0.1:8787/v1/models\n\
        curl http://127.0.0.1:8787/v1/chat/completions \\\n\
          -H 'Content-Type: application/json' \\\n\
-         -d '{\"model\":\"qwen2.5-1.5b-instruct-q4_k_m\",\"messages\":[{\"role\":\"user\",\"content\":\"привет\"}]}'"
+         -d '{\"model\":\"qwen2.5-1.5b-instruct-q4_k_m\",\"messages\":[{\"role\":\"user\",\"content\":\"привет\"}],\"stream\":true}'"
 }
 
 fn main() {
@@ -223,7 +226,7 @@ fn run(args: Args) -> Result<(), String> {
     let shared = Shared::new(backend, cfg);
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v0: http://{addr}/v1");
+    eprintln!("[openai] DI-NET OpenAI API v1: http://{addr}/v1");
     eprintln!("[openai] модель: {model_name}; сеть: выключена; loopback-only");
     if args.token.is_some() {
         eprintln!("[openai] bearer-токен включён (значение не печатается)");

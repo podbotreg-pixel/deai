@@ -1262,7 +1262,7 @@ Aider, OpenHands, IDE-плагины), подключается к DI-NET зам
       `max_completion_tokens`, `temperature`, `top_p`, `seed`, `stop`,
       `stream=false`; ответ OpenAI-формы (`id`, `object`, `created`,
       `choices[].message`, `finish_reason`, `usage`). Неподдержанное
-      отклоняется явно: `stream=true` (v1), `tools`/`functions`/роль
+      отклоняется явно: `stream=true` (до v1), `tools`/`functions`/роль
       `tool` (v2), `n>1`, non-text `response_format`. Необязательный
       bearer-токен, лимиты 64 КиБ заголовок / 1 МиБ тело, loopback-only
       (отказ на `0.0.0.0`). Тело запроса/ответа не логируется, только
@@ -1274,15 +1274,36 @@ Aider, OpenHands, IDE-плагины), подключается к DI-NET зам
       `finish_reason=length`; без токена 401, чужая модель 404,
       `stream`/`tools` 400. Тесты: 9 в `dinet-openai`, +2 в
       `dinet-llama` (lib 18). Документация — `docs/OPENAI-API.md`.
-- [ ] **v1 — стриминг и код-режим:** `stream=true` → SSE
-      `data: {...choices[].delta...}` + `data: [DONE]`; UTF-8 не режется
-      (использовать тот же потоковый путь, что `/api/turn`); `stop` и
-      лимиты применяются в ядре; `/v1/completions` с FIM-маркерами для
-      autocomplete (если модель их поддерживает); системный промпт
-      «код-помощник» без выдумывания API; `usage` считается по
-      токенайзеру; таймауты, лимит тела и конкурентных запросов.
-      Живая проверка: Continue/Cline/Aider → base URL `http://127.0.0.1:8787/v1`,
-      чат и inline-completion отвечают, сеть выключена.
+- [x] **v1 — стриминг и код-режим** (2026-12-09):
+      `stream=true` → настоящий SSE `chat.completion.chunk`
+      (роль → контент → `finish_reason` → опциональный usage →
+      `data: [DONE]`), куски пишутся по мере генерации через
+      `generate_stream_stats_with`, а не собираются заранее;
+      UTF-8-безопасная выдача (незавершённый символ держится, битые
+      байты заменяются, оборванный хвост отбрасывается);
+      `stream_options.include_usage=true` добавляет usage-чанк с
+      `choices:[]`; ошибка после начала потока — SSE `{"error":...}`
+      + `[DONE]`, до потока — обычный JSON со статусом.
+      `POST /v1/completions`: одна строка `prompt`, сырой промпт без
+      chat-template, `suffix` → FIM
+      `<|fim_prefix|>…<|fim_suffix|>…<|fim_middle|>` из токенов
+      словаря; у модели без FIM-токенов `suffix` → 400 **до** SSE.
+      `stop`/`seed`/лимиты применяются в ядре; `finish_reason` — из
+      `stopped_by_limit`, usage — токенайзер llama.cpp.
+      Живьём на Qwen2.5-1.5B Q4: чат SSE → `"Париж"`, 6 событий,
+      usage 23/3/26, `[DONE]`; `stop=["."]` в потоке → `"Париж"`,
+      `stop`; `max_tokens=4` → `"Три основных"`, `length`;
+      сырой completion и FIM-completion (стрим и без) отвечают;
+      gated-тест подтвердил специальную токенизацию FIM-маркеров.
+      SmolLM2-135M: `suffix` → 400 JSON, без suffix и чат SSE
+      работают. Официальный Python SDK `openai==3.66.0` прошёл чат,
+      SSE с usage, FIM (оба режима) и 404 `NotFoundError`.
+      Ограничение: Qwen2.5-1.5B-Instruct повторяет функцию вместо
+      заполнения середины — FIM-токены есть, FIM-обучения нет; это
+      качество модели, не API. Continue/Cline/Aider живьём ещё не
+      проверены. Тесты: 14 в `dinet-openai`, lib `dinet-llama` — 21
+      (+ FIM/поток gated на Qwen и SmolLM2). Документация —
+      `docs/OPENAI-API.md`.
 - [ ] **v2 — tools/JSON и маршрутизация по согласию:** проксирование
       `tools`/`tool_calls` в агентский слой DI-NET (только allowlist
       инструментов, гейты прав), `response_format` (json_object),
