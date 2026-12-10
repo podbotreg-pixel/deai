@@ -55,6 +55,10 @@ pub const MAX_INFO_BODY: usize = 16 * 1024;
 /// Оффер реестра: пачка сетевых записей (реестр растёт линейно, но
 /// разные узлы могут отставать на сотни эр) — 4 МиБ с запасом.
 pub const MAX_REG_OFFER: usize = 4 * 1024 * 1024;
+/// Инференс роя: тело запроса (JSON с сообщениями/параметрами).
+pub const MAX_INFER_ASK_PAYLOAD: usize = 128 * 1024;
+/// Инференс роя: тело ответа (сгенерированный текст + статистика).
+pub const MAX_INFER_REPLY_PAYLOAD: usize = 256 * 1024;
 pub const DEFAULT_FRAME_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +134,8 @@ const T_CQ: u8 = 52;
 /// Сетевой барьер фазы: номер фазы эры (0 = приглашение к эре).
 const T_PHASE: u8 = 51;
 const T_BAR_ERA: u8 = 53;
+const T_REQ_ID: u8 = 54;
+const T_OK: u8 = 55;
 const T_DELTA: u8 = 31;
 const T_NORM: u8 = 32;
 
@@ -186,6 +192,10 @@ pub enum MsgType {
     /// Сетевой барьер фазы эры (--net: фазы многопроцессных клиентов
     /// сшиваются волнами подписанных баров — общего барьера-нити нет).
     EraBar = 0x5D,
+    /// Инференс роя: запрос к узлам с моделью (JSON-тело, см. dinet-openai).
+    InferAsk = 0x5E,
+    /// Инференс роя: ответ узла на InferAsk.
+    InferReply = 0x5F,
 }
 
 impl MsgType {
@@ -221,6 +231,8 @@ impl MsgType {
             0x5B => MsgType::InfoBody,
             0x5C => MsgType::InfoSeal,
             0x5D => MsgType::EraBar,
+            0x5E => MsgType::InferAsk,
+            0x5F => MsgType::InferReply,
             _ => return None,
         })
     }
@@ -232,6 +244,8 @@ impl MsgType {
             MsgType::BlobChunk => MAX_BLOB_CHUNK,
             MsgType::RegOffer => MAX_REG_OFFER,
             MsgType::InfoBody => MAX_INFO_BODY,
+            MsgType::InferAsk => MAX_INFER_ASK_PAYLOAD,
+            MsgType::InferReply => MAX_INFER_REPLY_PAYLOAD,
             _ => DEFAULT_FRAME_LIMIT,
         }
     }
@@ -299,6 +313,11 @@ pub enum Payload {
     /// Сетевой барьер фазы эры: хэш эры + номер фазы (пересылается по
     /// CH_BARRIER); подписан ключом узла, как любой wire-кадр.
     EraBar { era: u32, miner: [u8; 32], phase: u8 },
+    /// Инференс роя: запрос (JSON-тело задаёт dinet-openai, протокол
+    /// его не интерпретирует). `req_id` — 16 случайных байт клиента.
+    InferAsk { req_id: [u8; 16], body: Vec<u8> },
+    /// Инференс роя: ответ; `ok=false` — body содержит текст ошибки.
+    InferReply { req_id: [u8; 16], ok: bool, body: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -487,6 +506,15 @@ fn encode_payload(p: &Payload) -> Vec<u8> {
             e.num(T_BAR_ERA, *era);
             e.b32(T_ERA, miner);
             e.num(T_PHASE, *phase as u32);
+        }
+        Payload::InferAsk { req_id, body } => {
+            e.bytes(T_REQ_ID, req_id);
+            e.bytes(T_BODY, body);
+        }
+        Payload::InferReply { req_id, ok, body } => {
+            e.bytes(T_REQ_ID, req_id);
+            e.bool(T_OK, *ok);
+            e.bytes(T_BODY, body);
         }
     }
     e.buf
@@ -790,6 +818,15 @@ fn decode_payload(mt: MsgType, b: &[u8]) -> Result<Payload, ProtoError> {
             miner: d.b32(T_ERA)?,
             phase: d.u8(T_PHASE)?,
         }),
+        MsgType::InferAsk => Ok(Payload::InferAsk {
+            req_id: d.b16(T_REQ_ID)?,
+            body: d.bytes(T_BODY, MAX_INFER_ASK_PAYLOAD)?,
+        }),
+        MsgType::InferReply => Ok(Payload::InferReply {
+            req_id: d.b16(T_REQ_ID)?,
+            ok: d.bool(T_OK)?,
+            body: d.bytes(T_BODY, MAX_INFER_REPLY_PAYLOAD)?,
+        }),
     }
 }
 
@@ -937,6 +974,23 @@ mod tests {
             (
                 MsgType::SkillShare,
                 Payload::SkillShare { skill_hash: [5; 32], abi_version: 1, body: vec![6u8; 1000] },
+            ),
+            (
+                MsgType::InferAsk,
+                Payload::InferAsk {
+                    req_id: [7; 16],
+                    body: r#"{"kind":"chat","messages":[["user","привет"]]}"#
+                        .as_bytes()
+                        .to_vec(),
+                },
+            ),
+            (
+                MsgType::InferReply,
+                Payload::InferReply {
+                    req_id: [7; 16],
+                    ok: true,
+                    body: r#"{"text":"привет","prompt_tokens":1}"#.as_bytes().to_vec(),
+                },
             ),
         ];
         for (mt, p) in cases {

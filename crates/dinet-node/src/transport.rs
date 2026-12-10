@@ -39,6 +39,9 @@ pub const CH_BARRIER: u8 = 10;
 /// DSL-канал (EFFEKT+DSL): carrier-логиты лёгких прокси узлов
 /// (фаза D+ между аудитом и отчётом; dinet-p2p маршрутизирует 0..CH_N).
 pub const CH_CARRIER: u8 = 11;
+/// Инференс роя: локальный OpenAI-сервер спрашивает узлы с моделью
+/// (InferAsk/InferReply; только при явном --swarm).
+pub const CH_INFER: u8 = 12;
 
 pub trait Transport {
     /// `to = None` → broadcast (все прочие узлы).

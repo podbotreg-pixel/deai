@@ -3,11 +3,19 @@ name = "dinet-openai"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "OpenAI-совместимый loopback API для локальной модели DI-NET"
+description = "OpenAI-совместимый loopback API для локальной модели DI-NET (+ рой по согласию)"
 
 [dependencies]
 dinet-chat = { path = "../dinet-chat" }
 dinet-llama = { path = "../dinet-llama" }
+# реальный рой (libp2p) для --swarm: фича p2p, по умолчанию выключена
+dinet-crypto = { path = "../dinet-crypto", optional = true }
+dinet-node = { path = "../dinet-node", optional = true }
+dinet-p2p = { path = "../dinet-p2p", optional = true }
+dinet-proto = { path = "../dinet-proto", optional = true }
+
+[features]
+p2p = ["dep:dinet-crypto", "dep:dinet-node", "dep:dinet-p2p", "dep:dinet-proto"]
 
 [[bin]]
 name = "dinet-openai"

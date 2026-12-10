@@ -15,6 +15,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 const DEFAULT_CTX: u32 = 2048;
 const DEFAULT_MAX_TOKENS: usize = 128;
 const DEFAULT_TEMP: f32 = 0.2;
+const DEFAULT_SWARM_TIMEOUT_MS: u64 = 15_000;
+const DEFAULT_SWARM_LISTEN: &str = "/ip4/127.0.0.1/tcp/0";
 
 struct Args {
     model: Option<PathBuf>,
@@ -25,7 +27,27 @@ struct Args {
     max_tokens: usize,
     temp: f32,
     token: Option<String>,
+    swarm: bool,
+    swarm_serve: bool,
+    swarm_listen: String,
+    swarm_peers: Vec<String>,
+    swarm_timeout_ms: u64,
+    swarm_seed: PathBuf,
     help: bool,
+}
+
+fn default_swarm_seed() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join("dinet/openai-swarm.seed");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".local/share/dinet/openai-swarm.seed");
+        }
+    }
+    PathBuf::from("dinet-openai-swarm.seed")
 }
 
 impl Default for Args {
@@ -39,13 +61,19 @@ impl Default for Args {
             max_tokens: DEFAULT_MAX_TOKENS,
             temp: DEFAULT_TEMP,
             token: None,
+            swarm: false,
+            swarm_serve: false,
+            swarm_listen: DEFAULT_SWARM_LISTEN.to_string(),
+            swarm_peers: Vec::new(),
+            swarm_timeout_ms: DEFAULT_SWARM_TIMEOUT_MS,
+            swarm_seed: default_swarm_seed(),
             help: false,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v1 (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v2b (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -59,9 +87,18 @@ fn usage() -> &'static str {
        --max-tokens N      дефолтный лимит ответа, 1..ctx-4 (128)\n\
        --temp F            дефолтная температура, 0..2 (0.2)\n\
        --token TOKEN       локальный bearer-токен (или DINET_OPENAI_TOKEN)\n\
+     \n\
+     Рой (нужна сборка с --features p2p; оба согласия по умолчанию выключены):\n\
+       --swarm             спрашивать рой до локальной модели (fallback локальный)\n\
+       --swarm-serve       обслуживать чужие InferAsk своей моделью (compute-вклад)\n\
+       --swarm-listen ADDR мост: ip:порт или multiaddr (/ip4/127.0.0.1/tcp/0)\n\
+       --swarm-peer ADDR   явный сосед, можно повторять (mDNS тоже работает)\n\
+       --swarm-timeout-ms N ожидание ответа роя, 100..600000 (15000)\n\
+       --swarm-seed PATH   ключ узла (~/.local/share/dinet/openai-swarm.seed)\n\
        -h, --help          эта справка\n\
      \n\
-     Маршруты: GET /v1/models, POST /v1/chat/completions (stream=true — SSE),\n\
+     Маршруты: GET /v1/models, POST /v1/chat/completions (stream=true — SSE,\n\
+     tools/tool_calls — промпт-протокол, исполняет клиент),\n\
      POST /v1/completions (stream, suffix/FIM — если модель умеет).\n\
      \n\
      Пример:\n\
@@ -147,6 +184,29 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.token = Some(token);
             }
+            "--swarm" => args.swarm = true,
+            "--swarm-serve" => args.swarm_serve = true,
+            "--swarm-listen" => {
+                args.swarm_listen = it.next().ok_or("--swarm-listen: нет значения")?;
+            }
+            "--swarm-peer" => {
+                let peer = it.next().ok_or("--swarm-peer: нет значения")?;
+                if peer.trim().is_empty() {
+                    return Err("--swarm-peer: пустой адрес".to_string());
+                }
+                args.swarm_peers.push(peer);
+            }
+            "--swarm-timeout-ms" => {
+                args.swarm_timeout_ms = it
+                    .next()
+                    .ok_or("--swarm-timeout-ms: нет значения")?
+                    .parse()
+                    .map_err(|e| format!("--swarm-timeout-ms: {e}"))?;
+            }
+            "--swarm-seed" => {
+                args.swarm_seed =
+                    PathBuf::from(it.next().ok_or("--swarm-seed: нет значения")?);
+            }
             "-h" | "--help" => args.help = true,
             other => return Err(format!("неизвестный аргумент {other:?}; см. --help")),
         }
@@ -170,6 +230,9 @@ fn parse_args() -> Result<Args, String> {
         if name.is_empty() {
             return Err("--model-name: пустое имя".to_string());
         }
+    }
+    if !(100..=600_000).contains(&args.swarm_timeout_ms) {
+        return Err("--swarm-timeout-ms: допустимо 100..600000".to_string());
     }
     Ok(args)
 }
@@ -223,11 +286,60 @@ fn run(args: Args) -> Result<(), String> {
         token: args.token.clone(),
         max_tokens_cap: args.ctx.saturating_sub(4) as usize,
     };
+
+    #[cfg(not(feature = "p2p"))]
+    if args.swarm || args.swarm_serve {
+        return Err(
+            "рой не собран: пересоберите с --features p2p \
+             (cargo build -p dinet-openai --features p2p)"
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "p2p")]
+    let shared = if args.swarm || args.swarm_serve {
+        use dinet_openai::swarm::{SwarmHandle, SwarmOptions};
+        use std::sync::{Arc, Mutex};
+        let backend = Arc::new(Mutex::new(backend));
+        let opts = SwarmOptions {
+            seed_path: args.swarm_seed.clone(),
+            listen: args.swarm_listen.clone(),
+            peers: args.swarm_peers.clone(),
+            ask: args.swarm,
+            serve: args.swarm_serve,
+            timeout: std::time::Duration::from_millis(args.swarm_timeout_ms),
+        };
+        let handle = SwarmHandle::start(
+            opts,
+            Arc::clone(&backend),
+            model_name.clone(),
+            cfg.max_tokens_cap,
+        )?;
+        eprintln!(
+            "[openai] swarm: узел {} · мост {}",
+            handle.short_id(),
+            handle.listen_addr()
+        );
+        eprintln!(
+            "[openai] swarm: запросы в рой {}; приём чужих запросов {}",
+            if args.swarm { "ВКЛ" } else { "выкл" },
+            if args.swarm_serve { "ВКЛ" } else { "выкл" }
+        );
+        Shared::with_swarm(backend, cfg, handle)
+    } else {
+        Shared::new(backend, cfg)
+    };
+    #[cfg(not(feature = "p2p"))]
     let shared = Shared::new(backend, cfg);
+
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v1: http://{addr}/v1");
-    eprintln!("[openai] модель: {model_name}; сеть: выключена; loopback-only");
+    eprintln!("[openai] DI-NET OpenAI API v2b: http://{addr}/v1");
+    eprintln!(
+        "[openai] модель: {model_name}; сеть: {}; приём роя: {}; loopback-only",
+        if args.swarm { "swarm" } else { "off" },
+        if args.swarm_serve { "on" } else { "off" }
+    );
     if args.token.is_some() {
         eprintln!("[openai] bearer-токен включён (значение не печатается)");
     }

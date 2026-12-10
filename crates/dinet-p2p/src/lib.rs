@@ -1657,7 +1657,7 @@ pub struct GossipBridge {
     pub addr: Option<Multiaddr>,
 }
 
-const CH_N: usize = 12; // SHARES..CH_CARRIER (0..11): мост маршрутизирует все каналы
+const CH_N: usize = 13; // SHARES..CH_INFER (0..12): мост маршрутизирует все каналы
 const TOPIC_BASE: &str = "dinet/v0";
 
 impl GossipBridge {

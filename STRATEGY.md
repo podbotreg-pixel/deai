@@ -575,16 +575,30 @@ design partners, один-два убедительных сценария и д
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.
-- [x] OpenAI-совместимый API v0/v1 (`dinet-openai`, `docs/OPENAI-API.md`):
+- [x] OpenAI-совместимый API v0/v2b (`dinet-openai`, `docs/OPENAI-API.md`):
   loopback `/v1/models`; `/v1/chat/completions` без стрима и со SSE
   (`stream_options.include_usage`, `[DONE]`); `/v1/completions` с сырым
   промптом, `suffix`/FIM и стримом; bearer-токен, per-request
-  `max_tokens`/`temperature`/`top_p`/`seed`/`stop`. Живьём на
-  Qwen2.5-1.5B: чат и поток → «Париж», `stop`/`max_tokens` честные;
-  SmolLM2 без FIM-токенов → 400 на `suffix`; официальный Python SDK
-  OpenAI 3.66.0 прошёл чат, SSE, FIM и 404. FIM у 1.5B-Instruct —
-  механически верный, но модель повторяет функцию: это ограничение
-  модели, не API. Continue/Cline/Aider и tools/сеть — ещё нет.
+  `max_tokens`/`temperature`/`top_p`/`seed`/`stop`. v2a: `tools`/
+  `tool_calls` промпт-протоколом `<tool_call>` (llama.cpp 0.1.160 не
+  передаёт tools в шаблон), `tool_choice` auto/none, история
+  `assistant.tool_calls` и роль `tool`; инструмент исполняет клиент;
+  SSE с tools буферизуется и отдаёт вызовы одним чанком. v2b: с фичей
+  `p2p` — `--swarm` (спрашивать рой) и `--swarm-serve` (считать чужие
+  запросы), раздельные согласия off by default, кадры
+  `InferAsk`/`InferReply` в канале 12; при молчании роя — локальный
+  fallback, провенанс `dinet.network` (`swarm`/`local-fallback`) в JSON
+  и финальном SSE-чанке. Живьём на Qwen2.5-1.5B: чат и поток → «Париж»,
+  `stop`/`max_tokens` честные; tools → `get_weather({"city":"Париж"})`
+  и ответ по результату инструмента; SmolLM2 без FIM-токенов → 400 на
+  `suffix`. Два процесса: toy-клиент получил «Париж» из роя (usage
+  23/3/26), tools и FIM через рой, затем `local-fallback` после
+  остановки сервера и снова `swarm` после его рестарта. Официальный
+  Python SDK OpenAI 3.66.0 прошёл чат, SSE, FIM, tools, tool-result loop
+  и 404. FIM у 1.5B-Instruct — механически верный, но модель повторяет
+  функцию: это ограничение модели, не API. Continue/Cline/Aider,
+  именованный `tool_choice`, JSON-режим и выбор модели по репутации —
+  ещё нет (v2c).
 
 ### 31–60 дней: «Первый живой вклад»
 
