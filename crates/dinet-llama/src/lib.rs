@@ -192,7 +192,21 @@ pub struct GenOptions {
     pub seed: Option<u32>,
     /// Дополнительные стоп-последовательности (OpenAI `stop`).
     pub stop: Vec<String>,
+    /// `response_format=json_object`: грамматика llama.cpp разрешает
+    /// генерировать только один JSON-объект. Это ограничение декодера,
+    /// а не просьба в промпте.
+    pub json: bool,
 }
+
+/// GBNF: ровно один JSON-объект — проверенная `json.gbnf` из
+/// llama-cpp-2 0.1.160, дословно (компактный JSON, без пробельных
+/// правил). Грамматика ограничивает декодер структурно.
+const JSON_OBJECT_GBNF: &str = r#"root   ::= object
+value  ::= object | array | string | number | ("true" | "false" | "null")
+object ::= "{" ( string ":" value ( "," string ":" value )* )? "}"
+array  ::= "[" ( value ( "," value )* )? "]"
+string ::= "\"" ( [^"\\] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]) )* "\""
+number ::= ("-"? ([0-9] | [1-9] [0-9]*)) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?"#;
 
 /// Текст из накопленных байт: незавершённый UTF-8-хвост (лимит токенов
 /// оборвал многобайтовый символ) отбрасывается, а не роняет ход.
@@ -403,7 +417,15 @@ impl LlamaChatModel {
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let temp = gen.temp.unwrap_or(self.opts.temp);
-        let mut chain = vec![LlamaSampler::temp(temp)];
+        let mut chain: Vec<LlamaSampler> = Vec::new();
+        // Грамматика идёт первой: она маскирует логиты до остальных
+        // сэмплеров, поэтому JSON получается структурно валидным.
+        if gen.json {
+            let grammar = LlamaSampler::grammar(&self.model, JSON_OBJECT_GBNF, "root")
+                .map_err(|e| (format!("json-грамматика: {e}"), String::new()))?;
+            chain.push(grammar);
+        }
+        chain.push(LlamaSampler::temp(temp));
         if let Some(p) = gen.top_p {
             if p < 1.0 {
                 chain.push(LlamaSampler::top_p(p, 1));
@@ -421,8 +443,10 @@ impl LlamaChatModel {
         // true, пока цикл не прерван EOS или стоп-строкой.
         let mut stopped_by_limit = true;
         for step in 0..max_tokens {
+            // `llama_sampler_sample` уже принимает выбранный токен во всех
+            // сэмплерах цепочки. Повторный accept не нужен (и для грамматики
+            // губителен: второй раз тот же символ уже не подходит).
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-            sampler.accept(token);
             if token == eos {
                 stopped_by_limit = false;
                 break;
@@ -1343,8 +1367,8 @@ mod tests {
         let mut sampler = LlamaSampler::chain_simple(vec![LlamaSampler::greedy()]);
         let mut out: Vec<u8> = Vec::new();
         for step in 0..max_tokens {
+            // sample() уже принимает токен; повторный accept не нужен.
             let token = sampler.sample(&ctx, batch.n_tokens() - 1);
-            sampler.accept(token);
             if token == vocab.eos() {
                 break;
             }
@@ -1383,6 +1407,43 @@ mod tests {
         assert_eq!(probe.base_logits.len(), tokens.len() * probe.n_vocab);
         assert!(probe.hidden.iter().all(|x| x.is_finite()));
         assert!(probe.base_logits.iter().all(|x| x.is_finite()));
+    }
+
+    /// JSON-режим на настоящей GGUF: грамматика обязана выдать объект,
+    /// а не текст вокруг; обрыв по лимиту — честный незакрытый JSON.
+    #[test]
+    fn json_grammar_outputs_object_gated_by_env() {
+        let Some(path) = std::env::var("DI_NET_GGUF").ok() else {
+            return;
+        };
+        let mut m = LlamaChatModel::load(
+            Path::new(&path),
+            LlamaOptions { max_tokens: 64, ctx_len: 512, ..LlamaOptions::default() },
+        )
+        .expect("GGUF загружается llama.cpp");
+        let gen = GenOptions {
+            max_tokens: Some(96),
+            temp: Some(0.0),
+            json: true,
+            ..GenOptions::default()
+        };
+        let (text, stats) = m
+            .bench_messages(
+                &[(
+                    "user".to_string(),
+                    "Верни JSON-объект с полями city и country для Парижа.".to_string(),
+                )],
+                &gen,
+            )
+            .expect("json generation");
+        println!("json: {text}; tokens={}", stats.generated_tokens);
+        let trimmed = text.trim();
+        assert!(trimmed.starts_with('{'), "{text}");
+        // Обрыв по лимиту токенов — честный незакрытый JSON; без обрыва
+        // грамматика обязана была закрыть объект.
+        if !stats.stopped_by_limit {
+            assert!(trimmed.ends_with('}'), "{text}");
+        }
     }
 
     /// Свежий adapter (B=0) ПРИНИМАЕТСЯ llama.cpp и НЕ меняет жадную

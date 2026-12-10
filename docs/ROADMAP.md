@@ -1353,12 +1353,29 @@ Aider, OpenHands, IDE-плагины), подключается к DI-NET зам
       и redial — снова `swarm`. Тесты: 28 в `dinet-openai` (+4 на тела
       роя/провенанс), 6 в `dinet-proto`. Документация —
       `docs/OPENAI-API.md`, `docs/PROTOCOL.md`.
-- [ ] **v2c — JSON, выбор модели и остальные поля:**
-      именованный `tool_choice`/`required`, `response_format`
-      (json_object), несколько `n` (последовательно, не параллельно на
-      слабом узле); выбор модели: локальная / разрешённая сетевая
-      (репутация и качество — после подписанного снапшота); `GET
-      /v1/models` показывает провенанс и цену (0).
+- [x] **v2c — JSON-грамматика и строгий tool_choice** (2026-12-10):
+      `response_format=json_object` ограничен настоящей GBNF-грамматикой
+      llama.cpp (компактный JSON-объект); у toy без GGUF — 400
+      `unsupported_parameter`; `tools`+JSON, `json_schema` и
+      `response_format` в completions — явный 400; невалидный/обрезанный
+      JSON — 500 `invalid_json`, в SSE — error+DONE. `tool_choice`
+      расширен до `required` и именованного `{"type":"function",...}`;
+      system-инструкция подстраивается, нарушение контракта — 500
+      `tool_choice_unmet` (без подмены обычным текстом). SSE с
+      JSON/tools буферизуется. Найден и исправлен двойной `accept` после
+      `llama_sampler_sample` — причина `GGML_ASSERT(!stacks.empty())`.
+      Живьём на Qwen2.5-1.5B Q4: JSON-объект `{"city":null,...}`,
+      `finish_reason=stop`, usage 70/9/79; SSE JSON; `required` → вызов
+      `get_weather({"city":"Париж"})`, usage 184/15/199; именованный →
+      `get_weather({"city":"Paris"})`; чужой именованный → 500
+      `tool_choice_unmet`; toy → 400; JSON через рой (A toy `--swarm` →
+      B Qwen `--swarm-serve`) с провенансом `swarm` и usage 71/9/80.
+      Тесты: 32 в `dinet-openai`, 22 в `dinet-llama` + gated JSON-тест.
+- [ ] **v2d — n>1, выбор модели и снапшот:**
+      несколько `n` (последовательно, не параллельно на слабом узле);
+      выбор модели: локальная / разрешённая сетевая (репутация и
+      качество — после подписанного снапшота); `GET /v1/models`
+      показывает провенанс и цену (0).
 - [ ] **v3 — embeddings и командная работа:** `/v1/embeddings` для
       локального RAG кода (эмбеддинги считаются на устройстве или в
       разрешённом рое), батчи, ограничения памяти; маршрутизация

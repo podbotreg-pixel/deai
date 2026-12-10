@@ -73,7 +73,7 @@ impl Default for Args {
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v2b (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v2c (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -334,7 +334,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v2b: http://{addr}/v1");
+    eprintln!("[openai] DI-NET OpenAI API v2c: http://{addr}/v1");
     eprintln!(
         "[openai] модель: {model_name}; сеть: {}; приём роя: {}; loopback-only",
         if args.swarm { "swarm" } else { "off" },

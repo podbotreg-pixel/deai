@@ -575,7 +575,7 @@ design partners, один-два убедительных сценария и д
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.
-- [x] OpenAI-совместимый API v0/v2b (`dinet-openai`, `docs/OPENAI-API.md`):
+- [x] OpenAI-совместимый API v0/v2c (`dinet-openai`, `docs/OPENAI-API.md`):
   loopback `/v1/models`; `/v1/chat/completions` без стрима и со SSE
   (`stream_options.include_usage`, `[DONE]`); `/v1/completions` с сырым
   промптом, `suffix`/FIM и стримом; bearer-токен, per-request
@@ -596,9 +596,12 @@ design partners, один-два убедительных сценария и д
   остановки сервера и снова `swarm` после его рестарта. Официальный
   Python SDK OpenAI 3.66.0 прошёл чат, SSE, FIM, tools, tool-result loop
   и 404. FIM у 1.5B-Instruct — механически верный, но модель повторяет
-  функцию: это ограничение модели, не API. Continue/Cline/Aider,
-  именованный `tool_choice`, JSON-режим и выбор модели по репутации —
-  ещё нет (v2c).
+  функцию: это ограничение модели, не API. v2c: настоящая GBNF-грамматика
+  для `response_format=json_object` (toy без GGUF → 400), `tool_choice`
+  `required`/именованный с честным `tool_choice_unmet`, JSON через рой;
+  двойной `accept` после `llama_sampler_sample` исправлен — грамматика
+  больше не роняет процесс. Continue/Cline/Aider, `n>1` и выбор модели по
+  репутации — ещё нет (v2d).
 
 ### 31–60 дней: «Первый живой вклад»
 
