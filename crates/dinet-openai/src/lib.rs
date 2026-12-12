@@ -1,4 +1,4 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2c).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2d).
 //!
 //! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
 //! SSE-стриминг, `tools`/`tool_calls`), `POST /v1/completions` (сырой
@@ -13,8 +13,9 @@
 //! (`--swarm`); при молчании роя отвечает локальная модель, а ответ несёт
 //! провенанс `dinet.network`. v2c: `tool_choice` `required`/именованный,
 //! `response_format=json_object` ограничен настоящей GBNF-грамматикой
-//! llama.cpp, `n>1` и embeddings — дальше. Неподдержанное отклоняется
-//! явно, а не игнорируется.
+//! llama.cpp. v2d: `n` 1..=8 — варианты считаются последовательно и
+//! локально (рой не спрашивается), usage суммируется честно. Embeddings —
+//! дальше. Неподдержанное отклоняется явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
 use dinet_llama::{GenOptions, GenStats, LlamaChatModel};
@@ -298,6 +299,14 @@ impl SwarmAttempt {
     }
 }
 
+/// Один сгенерированный вариант чата: готовые `wire`-вызовы и статистика.
+struct ChatVariant {
+    content: Option<String>,
+    calls: Vec<WireToolCall>,
+    stats: GenStats,
+    finish: &'static str,
+}
+
 // ---------------------------------------------------------------------------
 // Конфигурация и общий сервер
 // ---------------------------------------------------------------------------
@@ -406,6 +415,21 @@ impl Shared {
         SwarmAttempt::Off
     }
 
+    /// Провенанс для запроса, который не идёт в рой по устройству
+    /// (например, `n>1`). Если сеть включена, честно помечаем локальный
+    /// ответ, а не притворяемся, что спрашивали рой.
+    fn local_net(&self, reason: &str) -> SwarmAttempt {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return SwarmAttempt::Fallback(reason.to_string());
+            }
+        }
+        #[cfg(not(feature = "p2p"))]
+        let _ = reason;
+        SwarmAttempt::Off
+    }
+
     fn network_label(&self) -> &'static str {
         #[cfg(feature = "p2p")]
         if let Some(h) = &self.swarm {
@@ -466,7 +490,7 @@ impl Shared {
     pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
             return Reply::Json(Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2c\",\
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2d\",\
                  \"model\":{},\"network\":{},\"swarm_serve\":{}}}",
                 json_str(&self.cfg.model_name),
                 json_str(self.network_label()),
@@ -539,10 +563,14 @@ impl Shared {
         if let Some(resp) = self.model_mismatch(&parsed.model) {
             return Reply::Json(resp);
         }
-        let net = self.ask_swarm(&SwarmAsk::Chat {
-            messages: parsed.messages.clone(),
-            gen: parsed.gen.clone(),
-        });
+        let net = if parsed.n > 1 {
+            self.local_net("n>1: варианты считает локальная модель последовательно")
+        } else {
+            self.ask_swarm(&SwarmAsk::Chat {
+                messages: parsed.messages.clone(),
+                gen: parsed.gen.clone(),
+            })
+        };
         // JSON-объект гарантирует только GGUF-грамматика. Если роя нет
         // (или он не ответил), toy-бэкенд — явная ошибка до SSE/генерации.
         if parsed.json
@@ -561,6 +589,51 @@ impl Shared {
                 parsed,
                 net: Box::new(net),
             });
+        }
+        if parsed.n > 1 {
+            let mut choices = Vec::with_capacity(parsed.n);
+            let mut all_stats = Vec::with_capacity(parsed.n);
+            for index in 0..parsed.n {
+                let variant = match self.chat_variant(&parsed, index) {
+                    Ok(v) => v,
+                    Err((e, code)) => {
+                        return Reply::Json(Response::error(
+                            500,
+                            &e,
+                            "server_error",
+                            Some(code),
+                        ));
+                    }
+                };
+                all_stats.push(variant.stats.clone());
+                choices.push(format!(
+                    "{{\"index\":{index},\"message\":{},\"finish_reason\":{}}}",
+                    assistant_message_json(
+                        variant.content.as_deref(),
+                        &variant.calls
+                    ),
+                    json_str(variant.finish)
+                ));
+            }
+            let created = now_unix();
+            let id = self.next_id("chatcmpl");
+            let usage = aggregate_usage(&all_stats);
+            let dinet = net
+                .net_json()
+                .map(|j| format!(",\"dinet\":{j}"))
+                .unwrap_or_default();
+            return Reply::Json(Response::ok(format!(
+                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{},\
+                 \"model\":{},\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{},\
+                 \"completion_tokens\":{},\"total_tokens\":{}}}{dinet}}}",
+                json_str(&id),
+                created,
+                json_str(&self.cfg.model_name),
+                choices.join(","),
+                usage.prompt_tokens,
+                usage.generated_tokens,
+                usage.prompt_tokens + usage.generated_tokens
+            )));
         }
         let (text, stats) = match &net {
             SwarmAttempt::Used(o) => (o.text.clone(), o.stats.clone()),
@@ -644,6 +717,59 @@ impl Shared {
             .collect()
     }
 
+    /// Сгенерировать и проверить один вариант чата. Ошибка несёт код для
+    /// OpenAI-формы (`server_error`/`invalid_json`/`tool_choice_unmet`).
+    fn chat_variant(
+        &self,
+        parsed: &ChatRequest,
+        index: usize,
+    ) -> Result<ChatVariant, (String, &'static str)> {
+        let gen = choice_gen(&parsed.gen, index);
+        let (text, stats) = {
+            let mut backend = self.lock_backend();
+            backend
+                .complete(&parsed.messages, &gen)
+                .map_err(|e| (e, "server_error"))?
+        };
+        if parsed.json {
+            ensure_json_object(&text).map_err(|e| (e, "invalid_json"))?;
+        }
+        let tools_active =
+            !parsed.tools.is_empty() && parsed.tool_choice.calls_allowed();
+        let (content, calls) = if tools_active {
+            let (content, calls) =
+                apply_tool_choice(&text, &parsed.tools, &parsed.tool_choice)
+                    .map_err(|e| (e, "tool_choice_unmet"))?;
+            (content, self.wire_calls(&calls))
+        } else {
+            (Some(text), Vec::new())
+        };
+        let finish = if !calls.is_empty() {
+            "tool_calls"
+        } else if stats.stopped_by_limit {
+            "length"
+        } else {
+            "stop"
+        };
+        Ok(ChatVariant { content, calls, stats, finish })
+    }
+
+    /// Сгенерировать один вариант completion (при наличии `suffix` — FIM).
+    fn completion_variant(
+        &self,
+        parsed: &CompletionRequest,
+        index: usize,
+    ) -> Result<(String, GenStats, &'static str), String> {
+        let gen = choice_gen(&parsed.gen, index);
+        let mut backend = self.lock_backend();
+        let (text, stats) = match &parsed.suffix {
+            Some(suffix) => backend.complete_fim(&parsed.prompt, suffix, &gen),
+            None => backend.complete_prompt(&parsed.prompt, &gen),
+        }?;
+        let finish = if stats.stopped_by_limit { "length" } else { "stop" };
+        Ok((text, stats, finish))
+    }
+
     fn completions(&self, req: &Request) -> Reply {
         let parsed = match parse_completion_request(&req.body, self.cfg.max_tokens_cap) {
             Ok(p) => p,
@@ -654,11 +780,15 @@ impl Shared {
         if let Some(resp) = self.model_mismatch(&parsed.model) {
             return Reply::Json(resp);
         }
-        let net = self.ask_swarm(&SwarmAsk::Completion {
-            prompt: parsed.prompt.clone(),
-            suffix: parsed.suffix.clone(),
-            gen: parsed.gen.clone(),
-        });
+        let net = if parsed.n > 1 {
+            self.local_net("n>1: варианты считает локальная модель последовательно")
+        } else {
+            self.ask_swarm(&SwarmAsk::Completion {
+                prompt: parsed.prompt.clone(),
+                suffix: parsed.suffix.clone(),
+                gen: parsed.gen.clone(),
+            })
+        };
         let used = matches!(net, SwarmAttempt::Used(_));
         if parsed.suffix.is_some() && !used {
             let fim = self.lock_backend().fim_supported();
@@ -677,6 +807,49 @@ impl Shared {
                 parsed,
                 net: Box::new(net),
             });
+        }
+        if parsed.n > 1 {
+            let mut choices = Vec::with_capacity(parsed.n);
+            let mut all_stats = Vec::with_capacity(parsed.n);
+            for index in 0..parsed.n {
+                let (text, stats, finish) = match self.completion_variant(&parsed, index) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Reply::Json(Response::error(
+                            500,
+                            &e,
+                            "server_error",
+                            None,
+                        ));
+                    }
+                };
+                all_stats.push(stats);
+                choices.push(format!(
+                    "{{\"text\":{},\"index\":{index},\"logprobs\":null,\
+                     \"finish_reason\":{}}}",
+                    json_str(&text),
+                    json_str(finish)
+                ));
+            }
+            let created = now_unix();
+            let id = self.next_id("cmpl");
+            let usage = aggregate_usage(&all_stats);
+            let dinet = net
+                .net_json()
+                .map(|j| format!(",\"dinet\":{j}"))
+                .unwrap_or_default();
+            return Reply::Json(Response::ok(format!(
+                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\
+                 \"model\":{},\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{},\
+                 \"completion_tokens\":{},\"total_tokens\":{}}}{dinet}}}",
+                json_str(&id),
+                created,
+                json_str(&self.cfg.model_name),
+                choices.join(","),
+                usage.prompt_tokens,
+                usage.generated_tokens,
+                usage.prompt_tokens + usage.generated_tokens
+            )));
         }
         let (text, stats) = match &net {
             SwarmAttempt::Used(o) => (o.text.clone(), o.stats.clone()),
@@ -737,6 +910,9 @@ impl Shared {
         net: SwarmAttempt,
         out: &mut dyn Write,
     ) -> std::io::Result<()> {
+        if parsed.n > 1 {
+            return self.stream_chat_multi(parsed, net, out);
+        }
         let created = now_unix();
         let id = self.next_id("chatcmpl");
         let model = json_str(&self.cfg.model_name);
@@ -744,14 +920,15 @@ impl Shared {
             .net_json()
             .map(|j| format!(",\"dinet\":{j}"))
             .unwrap_or_default();
-        let chunk = |delta: &str, finish: &str, extra: &str| {
+        let chunk = |index: usize, delta: &str, finish: &str, extra: &str| {
             format!(
                 "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\
-                 \"model\":{},\"choices\":[{{\"index\":0,\"delta\":{},\
+                 \"model\":{},\"choices\":[{{\"index\":{},\"delta\":{},\
                  \"finish_reason\":{}{}}}]}}",
                 json_str(&id),
                 created,
                 model,
+                index,
                 delta,
                 finish,
                 extra
@@ -759,7 +936,7 @@ impl Shared {
         };
         sse_data(
             out,
-            &chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null", ""),
+            &chunk(0, "{\"role\":\"assistant\",\"content\":\"\"}", "null", ""),
         )?;
         // С tools и json поток буферизуется: вызовы/валидность JSON нужно
         // знать до отдачи чанков. Без них — настоящий токен-стриминг.
@@ -784,13 +961,13 @@ impl Shared {
                 };
                 if let Some(content) = content {
                     let delta = format!("{{\"content\":{}}}", json_str(&content));
-                    sse_data(out, &chunk(&delta, "null", ""))?;
+                    sse_data(out, &chunk(0, &delta, "null", ""))?;
                 }
                 let calls = self.wire_calls(&model_calls);
                 if !calls.is_empty() {
                     sse_data(
                         out,
-                        &chunk(&tool_calls_delta_json(&calls), "null", ""),
+                        &chunk(0, &tool_calls_delta_json(&calls), "null", ""),
                     )?;
                 }
                 let finish = if !calls.is_empty() {
@@ -800,14 +977,14 @@ impl Shared {
                 } else {
                     "stop"
                 };
-                sse_data(out, &chunk("{}", &json_str(finish), &extra))?;
+                sse_data(out, &chunk(0, "{}", &json_str(finish), &extra))?;
             } else {
                 for piece in sse_text_chunks(&o.text) {
                     let delta = format!("{{\"content\":{}}}", json_str(piece));
-                    sse_data(out, &chunk(&delta, "null", ""))?;
+                    sse_data(out, &chunk(0, &delta, "null", ""))?;
                 }
                 let finish = if o.stats.stopped_by_limit { "length" } else { "stop" };
-                sse_data(out, &chunk("{}", &json_str(finish), &extra))?;
+                sse_data(out, &chunk(0, "{}", &json_str(finish), &extra))?;
             }
             if parsed.include_usage {
                 let usage = usage_json(
@@ -839,13 +1016,13 @@ impl Shared {
                             if let Some(content) = content {
                                 let delta =
                                     format!("{{\"content\":{}}}", json_str(&content));
-                                sse_data(out, &chunk(&delta, "null", ""))?;
+                                sse_data(out, &chunk(0, &delta, "null", ""))?;
                             }
                             let calls = self.wire_calls(&model_calls);
                             if !calls.is_empty() {
                                 sse_data(
                                     out,
-                                    &chunk(&tool_calls_delta_json(&calls), "null", ""),
+                                    &chunk(0, &tool_calls_delta_json(&calls), "null", ""),
                                 )?;
                             }
                             let finish = if !calls.is_empty() {
@@ -855,7 +1032,7 @@ impl Shared {
                             } else {
                                 "stop"
                             };
-                            sse_data(out, &chunk("{}", &json_str(finish), &extra))?;
+                            sse_data(out, &chunk(0, "{}", &json_str(finish), &extra))?;
                             if parsed.include_usage {
                                 let usage = usage_json(
                                     "chat.completion.chunk",
@@ -885,7 +1062,7 @@ impl Shared {
                 return;
             }
             let delta = format!("{{\"content\":{}}}", json_str(piece));
-            if let Err(e) = sse_data(out, &chunk(&delta, "null", "")) {
+            if let Err(e) = sse_data(out, &chunk(0, &delta, "null", "")) {
                 write_err = Some(e);
             }
         };
@@ -899,7 +1076,7 @@ impl Shared {
         match result {
             Ok(stats) => {
                 let finish = if stats.stopped_by_limit { "length" } else { "stop" };
-                sse_data(out, &chunk("{}", &json_str(finish), &extra))?;
+                sse_data(out, &chunk(0, "{}", &json_str(finish), &extra))?;
                 if parsed.include_usage {
                     let usage = usage_json(
                         "chat.completion.chunk",
@@ -920,12 +1097,96 @@ impl Shared {
         out.flush()
     }
 
+    /// SSE для `n>1`: варианты считаются последовательно и буферизуются,
+    /// затем отдаются чанками со своими `index`; usage — общий (промпт один
+    /// раз, completion — сумма по вариантам).
+    fn stream_chat_multi(
+        &self,
+        parsed: ChatRequest,
+        net: SwarmAttempt,
+        out: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        let created = now_unix();
+        let id = self.next_id("chatcmpl");
+        let model = json_str(&self.cfg.model_name);
+        let extra = net
+            .net_json()
+            .map(|j| format!(",\"dinet\":{j}"))
+            .unwrap_or_default();
+        let mut variants = Vec::with_capacity(parsed.n);
+        for index in 0..parsed.n {
+            match self.chat_variant(&parsed, index) {
+                Ok(v) => variants.push(v),
+                Err((e, _code)) => {
+                    sse_data(out, &sse_error(&e, "server_error"))?;
+                    sse_data(out, "[DONE]")?;
+                    return out.flush();
+                }
+            }
+        }
+        let chunk = |index: usize, delta: &str, finish: &str, extra: &str| {
+            format!(
+                "{{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{},\
+                 \"model\":{},\"choices\":[{{\"index\":{},\"delta\":{},\
+                 \"finish_reason\":{}{}}}]}}",
+                json_str(&id),
+                created,
+                model,
+                index,
+                delta,
+                finish,
+                extra
+            )
+        };
+        for (index, v) in variants.iter().enumerate() {
+            sse_data(
+                out,
+                &chunk(
+                    index,
+                    "{\"role\":\"assistant\",\"content\":\"\"}",
+                    "null",
+                    "",
+                ),
+            )?;
+            if let Some(content) = &v.content {
+                for piece in sse_text_chunks(content) {
+                    let delta = format!("{{\"content\":{}}}", json_str(piece));
+                    sse_data(out, &chunk(index, &delta, "null", ""))?;
+                }
+            }
+            if !v.calls.is_empty() {
+                sse_data(
+                    out,
+                    &chunk(index, &tool_calls_delta_json(&v.calls), "null", ""),
+                )?;
+            }
+            let last = if index + 1 == variants.len() { &extra } else { "" };
+            sse_data(out, &chunk(index, "{}", &json_str(v.finish), last))?;
+        }
+        if parsed.include_usage {
+            let all: Vec<GenStats> = variants.iter().map(|v| v.stats.clone()).collect();
+            let usage = usage_json(
+                "chat.completion.chunk",
+                &id,
+                created,
+                &self.cfg.model_name,
+                &aggregate_usage(&all),
+            );
+            sse_data(out, &usage)?;
+        }
+        sse_data(out, "[DONE]")?;
+        out.flush()
+    }
+
     fn stream_completion(
         &self,
         parsed: CompletionRequest,
         net: SwarmAttempt,
         out: &mut dyn Write,
     ) -> std::io::Result<()> {
+        if parsed.n > 1 {
+            return self.stream_completion_multi(parsed, net, out);
+        }
         let created = now_unix();
         let id = self.next_id("cmpl");
         let model = json_str(&self.cfg.model_name);
@@ -933,25 +1194,26 @@ impl Shared {
             .net_json()
             .map(|j| format!(",\"dinet\":{j}"))
             .unwrap_or_default();
-        let chunk = |text: &str, finish: &str, extra: &str| {
+        let chunk = |index: usize, text: &str, finish: &str, extra: &str| {
             format!(
                 "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\
-                 \"model\":{},\"choices\":[{{\"text\":{},\"index\":0,\
+                 \"model\":{},\"choices\":[{{\"text\":{},\"index\":{},\
                  \"logprobs\":null,\"finish_reason\":{}{}}}]}}",
                 json_str(&id),
                 created,
                 model,
                 json_str(text),
+                index,
                 finish,
                 extra
             )
         };
         if let SwarmAttempt::Used(o) = &net {
             for piece in sse_text_chunks(&o.text) {
-                sse_data(out, &chunk(piece, "null", ""))?;
+                sse_data(out, &chunk(0, piece, "null", ""))?;
             }
             let finish = if o.stats.stopped_by_limit { "length" } else { "stop" };
-            sse_data(out, &chunk("", &json_str(finish), &extra))?;
+            sse_data(out, &chunk(0, "", &json_str(finish), &extra))?;
             if parsed.include_usage {
                 let usage = usage_json(
                     "text_completion",
@@ -970,7 +1232,7 @@ impl Shared {
             if write_err.is_some() {
                 return;
             }
-            if let Err(e) = sse_data(out, &chunk(piece, "null", "")) {
+            if let Err(e) = sse_data(out, &chunk(0, piece, "null", "")) {
                 write_err = Some(e);
             }
         };
@@ -989,7 +1251,7 @@ impl Shared {
         match result {
             Ok(stats) => {
                 let finish = if stats.stopped_by_limit { "length" } else { "stop" };
-                sse_data(out, &chunk("", &json_str(finish), &extra))?;
+                sse_data(out, &chunk(0, "", &json_str(finish), &extra))?;
                 if parsed.include_usage {
                     let usage = usage_json(
                         "text_completion",
@@ -1004,6 +1266,68 @@ impl Shared {
             Err(e) => {
                 sse_data(out, &sse_error(&e, "server_error"))?;
             }
+        }
+        sse_data(out, "[DONE]")?;
+        out.flush()
+    }
+
+    /// SSE для `n>1` completions: варианты считаются последовательно и
+    /// буферизуются, затем отдаются чанками со своими `index`.
+    fn stream_completion_multi(
+        &self,
+        parsed: CompletionRequest,
+        net: SwarmAttempt,
+        out: &mut dyn Write,
+    ) -> std::io::Result<()> {
+        let created = now_unix();
+        let id = self.next_id("cmpl");
+        let model = json_str(&self.cfg.model_name);
+        let extra = net
+            .net_json()
+            .map(|j| format!(",\"dinet\":{j}"))
+            .unwrap_or_default();
+        let mut variants = Vec::with_capacity(parsed.n);
+        for index in 0..parsed.n {
+            match self.completion_variant(&parsed, index) {
+                Ok(v) => variants.push(v),
+                Err(e) => {
+                    sse_data(out, &sse_error(&e, "server_error"))?;
+                    sse_data(out, "[DONE]")?;
+                    return out.flush();
+                }
+            }
+        }
+        let chunk = |index: usize, text: &str, finish: &str, extra: &str| {
+            format!(
+                "{{\"id\":{},\"object\":\"text_completion\",\"created\":{},\
+                 \"model\":{},\"choices\":[{{\"text\":{},\"index\":{},\
+                 \"logprobs\":null,\"finish_reason\":{}{}}}]}}",
+                json_str(&id),
+                created,
+                model,
+                json_str(text),
+                index,
+                finish,
+                extra
+            )
+        };
+        for (index, (text, _, finish)) in variants.iter().enumerate() {
+            for piece in sse_text_chunks(text) {
+                sse_data(out, &chunk(index, piece, "null", ""))?;
+            }
+            let last = if index + 1 == variants.len() { &extra } else { "" };
+            sse_data(out, &chunk(index, "", &json_str(finish), last))?;
+        }
+        if parsed.include_usage {
+            let all: Vec<GenStats> = variants.iter().map(|(_, s, _)| s.clone()).collect();
+            let usage = usage_json(
+                "text_completion",
+                &id,
+                created,
+                &self.cfg.model_name,
+                &aggregate_usage(&all),
+            );
+            sse_data(out, &usage)?;
         }
         sse_data(out, "[DONE]")?;
         out.flush()
@@ -1060,6 +1384,26 @@ fn usage_json(object: &str, id: &str, created: u64, model: &str, stats: &GenStat
         stats.generated_tokens,
         total
     )
+}
+
+/// Seed варианта: базовый seed + индекс. Иначе при фиксированном seed
+/// все `n` ответов при `temperature>0` были бы одинаковыми.
+fn choice_gen(gen: &GenOptions, index: usize) -> GenOptions {
+    let mut out = gen.clone();
+    if let Some(seed) = out.seed {
+        out.seed = Some(seed.wrapping_add(index as u32));
+    }
+    out
+}
+
+/// usage для `n` вариантов: промпт считается один раз, completion — сумма
+/// по всем вариантам (как в OpenAI API).
+fn aggregate_usage(stats: &[GenStats]) -> GenStats {
+    GenStats {
+        prompt_tokens: stats.first().map_or(0, |s| s.prompt_tokens),
+        generated_tokens: stats.iter().map(|s| s.generated_tokens).sum(),
+        ..GenStats::default()
+    }
 }
 
 fn token_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1692,6 +2036,8 @@ pub struct ChatRequest {
     model: Option<String>,
     messages: Vec<(String, String)>,
     gen: GenOptions,
+    /// Сколько вариантов ответа вернуть (генерация последовательная).
+    n: usize,
     stream: bool,
     include_usage: bool,
     tools: Vec<ToolSpec>,
@@ -1706,6 +2052,8 @@ pub struct CompletionRequest {
     prompt: String,
     suffix: Option<String>,
     gen: GenOptions,
+    /// Сколько вариантов ответа вернуть (генерация последовательная).
+    n: usize,
     stream: bool,
     include_usage: bool,
 }
@@ -1714,18 +2062,32 @@ pub struct CompletionRequest {
 struct CommonRequest {
     model: Option<String>,
     gen: GenOptions,
+    /// Число вариантов ответа, 1..=MAX_N.
+    n: usize,
     stream: bool,
     include_usage: bool,
     /// Требуется ровно один JSON-объект (`response_format=json_object`).
     json: bool,
 }
 
+/// Максимум вариантов `n` на запрос: локальная генерация последовательная,
+/// поэтому предел защищает слабый узел от случайного `n=128`.
+const MAX_N: u64 = 8;
+
 fn parse_common(root: &Json, max_tokens_cap: usize) -> Result<CommonRequest, String> {
-    if let Some(n) = root.get("n").and_then(as_u64) {
-        if n != 1 {
-            return Err(format!("n={n} не поддержано в v2: только один вариант"));
+    let n = match root.get("n") {
+        None | Some(Json::Null) => 1,
+        Some(v) => {
+            let n = as_u64(v)
+                .ok_or_else(|| format!("n: нужно целое от 1 до {MAX_N}"))?;
+            if n == 0 || n > MAX_N {
+                return Err(format!(
+                    "n={n}: допустимо 1..{MAX_N} (генерация последовательная)"
+                ));
+            }
+            n as usize
         }
-    }
+    };
     let json = match root.get("response_format") {
         None | Some(Json::Null) => false,
         Some(rf @ Json::Object(_)) => match rf.get("type").and_then(Json::as_str) {
@@ -1774,6 +2136,7 @@ fn parse_common(root: &Json, max_tokens_cap: usize) -> Result<CommonRequest, Str
     Ok(CommonRequest {
         model,
         gen: parse_gen_fields(root, max_tokens_cap)?,
+        n,
         stream,
         include_usage,
         json,
@@ -2490,6 +2853,7 @@ fn parse_chat_request(body: &[u8], max_tokens_cap: usize) -> Result<ChatRequest,
         model: common.model,
         messages,
         gen,
+        n: common.n,
         stream: common.stream,
         include_usage: common.include_usage,
         tools,
@@ -2548,6 +2912,7 @@ fn parse_completion_request(
         prompt,
         suffix,
         gen: common.gen,
+        n: common.n,
         stream: common.stream,
         include_usage: common.include_usage,
     })
@@ -2925,7 +3290,9 @@ mod tests {
         assert!(parse_chat_request(base.as_bytes(), 64).is_ok());
         for (needle, body) in [
             ("tool_call_id", r#"{"messages":[{"role":"tool","content":"hi"}]}"#),
-            ("n", r#"{"n":2,"messages":[{"role":"user","content":"hi"}]}"#),
+            ("n", r#"{"n":0,"messages":[{"role":"user","content":"hi"}]}"#),
+            ("n", r#"{"n":9,"messages":[{"role":"user","content":"hi"}]}"#),
+            ("n", r#"{"n":"2","messages":[{"role":"user","content":"hi"}]}"#),
             ("response_format", r#"{"response_format":{"type":"json_schema"},"messages":[{"role":"user","content":"hi"}]}"#),
             ("max_tokens", r#"{"max_tokens":999,"messages":[{"role":"user","content":"hi"}]}"#),
             ("temperature", r#"{"temperature":3,"messages":[{"role":"user","content":"hi"}]}"#),
@@ -3347,6 +3714,93 @@ mod tests {
     }
 
     #[test]
+    fn chat_request_supports_n_and_derives_seed_usage() {
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],
+            "n":3,"seed":7}"#;
+        let p = parse_chat_request(body.as_bytes(), 64).expect("n=3");
+        assert_eq!(p.n, 3);
+        assert_eq!(choice_gen(&p.gen, 0).seed, Some(7));
+        assert_eq!(choice_gen(&p.gen, 2).seed, Some(9));
+
+        let default =
+            parse_chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#, 64)
+                .expect("default");
+        assert_eq!(default.n, 1);
+
+        let stats = [
+            GenStats { prompt_tokens: 10, generated_tokens: 3, ..GenStats::default() },
+            GenStats { prompt_tokens: 10, generated_tokens: 4, ..GenStats::default() },
+        ];
+        let usage = aggregate_usage(&stats);
+        assert_eq!(usage.prompt_tokens, 10, "промпт не суммируется");
+        assert_eq!(usage.generated_tokens, 7);
+    }
+
+    #[test]
+    fn chat_endpoint_returns_n_choices_with_summed_usage() {
+        let shared = toy();
+        let body = r#"{"messages":[{"role":"user","content":"привет"}],
+            "n":2,"temperature":0}"#;
+        let r = json_reply(shared.handle(&req("POST", "/v1/chat/completions", body)));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let root = parse_json(&r.body).expect("json");
+        let choices = root.get("choices").and_then(Json::as_array).expect("choices");
+        assert_eq!(choices.len(), 2, "{}", r.body);
+        assert_eq!(choices[0].get("index").and_then(as_u64), Some(0));
+        assert_eq!(choices[1].get("index").and_then(as_u64), Some(1));
+        assert_eq!(
+            choices[0]
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Json::as_str),
+            choices[1]
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Json::as_str),
+            "toy отвечает одинаково, usage обязан быть удвоен"
+        );
+        let usage = root.get("usage").expect("usage");
+        let prompt = usage.get("prompt_tokens").and_then(as_u64).unwrap();
+        let completion = usage.get("completion_tokens").and_then(as_u64).unwrap();
+        assert!(completion > 0, "{}", r.body);
+        assert_eq!(
+            usage.get("total_tokens").and_then(as_u64),
+            Some(prompt + completion)
+        );
+    }
+
+    #[test]
+    fn completions_endpoint_returns_n_choices() {
+        let shared = toy();
+        let body = r#"{"prompt":"привет","n":2,"temperature":0}"#;
+        let r = json_reply(shared.handle(&req("POST", "/v1/completions", body)));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let root = parse_json(&r.body).expect("json");
+        let choices = root.get("choices").and_then(Json::as_array).expect("choices");
+        assert_eq!(choices.len(), 2, "{}", r.body);
+        assert_eq!(choices[0].get("index").and_then(as_u64), Some(0));
+        assert_eq!(choices[1].get("index").and_then(as_u64), Some(1));
+    }
+
+    #[test]
+    fn chat_stream_with_n_emits_each_choice_index() {
+        let shared = toy();
+        let body = r#"{"messages":[{"role":"user","content":"привет"}],
+            "n":2,"stream":true,"stream_options":{"include_usage":true}}"#;
+        let sse = collect_sse(
+            &shared,
+            shared.handle(&req("POST", "/v1/chat/completions", body)),
+        );
+        assert!(sse.contains("\"index\":0"), "{sse}");
+        assert!(sse.contains("\"index\":1"), "{sse}");
+        assert!(sse.contains("\"finish_reason\":\"stop\""), "{sse}");
+        assert!(sse.contains("\"usage\":{"), "{sse}");
+        assert!(sse.trim_end().ends_with("data: [DONE]"), "{sse}");
+        let usage = sse.rfind("\"usage\":{").unwrap();
+        assert!(sse[usage..].contains("\"completion_tokens\":"), "{sse}");
+    }
+
+    #[test]
     fn chat_endpoint_returns_openai_shape() {
         let shared = toy();
         let body = r#"{"model":"toy-v0","messages":[{"role":"user","content":"привет"}],"temperature":0,"max_tokens":16}"#;
@@ -3485,7 +3939,7 @@ mod tests {
         let shared = toy();
         let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        assert!(health.body.contains("\"api\":\"v2c\""), "{}", health.body);
+        assert!(health.body.contains("\"api\":\"v2d\""), "{}", health.body);
         assert!(health.body.contains("\"network\":\"off\""), "{}", health.body);
         let unknown = json_reply(shared.handle(&req("GET", "/v1/nope", "")));
         assert_eq!(unknown.status, 404);

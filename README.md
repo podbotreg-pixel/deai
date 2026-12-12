@@ -64,17 +64,19 @@ smoke: Qwen2.5-3B — 9/9, 1.5B — 8/9, SmolLM2-135M — 2/9.
 AI-кодинг через OpenAI-совместимый API (локально, loopback, без аккаунта):
 `cargo run --release -p dinet-openai -- --model PATH.gguf`, затем base URL
 `http://127.0.0.1:8787/v1` и model id из `GET /v1/models`.
-v2c: `/v1/models`, `/v1/chat/completions` (stream → SSE,
+v2d: `/v1/models`, `/v1/chat/completions` (stream → SSE,
 `stream_options.include_usage`, `tools`/`tool_calls` через промпт-протокол,
 `tool_choice` auto/none/required/именованный,
-`response_format=json_object` через настоящую GBNF-грамматику),
-`/v1/completions` (stream, `suffix` → FIM, если модель умеет).
-Инструменты исполняет клиент; SSE с tools/JSON буферизуется. Проверено
-официальным Python SDK OpenAI на Qwen2.5-1.5B, включая tool-result loop;
-JSON и strict tool_choice — живыми прогонами. С фичей `p2p` сервер умеет
-спрашивать рой (`--swarm`) и отдавать свой compute (`--swarm-serve`) —
-раздельные согласия, оба выключены по умолчанию; при молчании роя —
-локальный fallback с явным провенансом. `n>1` и выбор модели — v2d,
+`response_format=json_object` через настоящую GBNF-грамматику, `n` 1..8),
+`/v1/completions` (stream, `suffix` → FIM, если модель умеет, `n` 1..8).
+Инструменты исполняет клиент; SSE с tools/JSON буферизуется. Варианты
+`n>1` считаются последовательно и локально (рой не спрашивается),
+usage суммируется честно. Проверено официальным Python SDK OpenAI на
+Qwen2.5-1.5B, включая tool-result loop; JSON, strict tool_choice и
+`n>1` — живыми прогонами. С фичей `p2p` сервер умеет спрашивать рой
+(`--swarm`) и отдавать свой compute (`--swarm-serve`) — раздельные
+согласия, оба выключены по умолчанию; при молчании роя — локальный
+fallback с явным провенансом. Выбор модели и подписанный снапшот — v2e,
 IDE-клиенты — следующий шаг. Детали, curl-примеры и ограничения —
 [`docs/OPENAI-API.md`](docs/OPENAI-API.md).
 
@@ -108,7 +110,7 @@ crates/
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,
                       экспорт в adapter-GGUF
   dinet-llama/        llama.cpp (GGUF Q4): `LlamaChatModel` — тот же трейт `ChatModel`
-  dinet-openai/       M5 v2c: OpenAI-совместимый API на loopback (`/v1/models`,
+  dinet-openai/       M5 v2d: OpenAI-совместимый API на loopback (`/v1/models`,
                       `/v1/chat/completions` со SSE и tools/tool_calls,
                       `/v1/completions` с FIM); std-only HTTP/JSON, без аккаунтов;
                       с фичей p2p — `--swarm`/`--swarm-serve` (раздельные согласия)
@@ -191,9 +193,9 @@ cargo run -p dinet-llama --bin llamachat -- /tmp/opencode/gemma270m.gguf "При
                              # LlamaChatModel реализует ТОТ ЖЕ трейт ChatModel, что и
                              # микроязыковая сеть роя (webchat/Qt-клиент подложит её флагом)
 cargo run --release -p dinet-openai -- --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-                             # M5 v2c: OpenAI-совместимый API только на 127.0.0.1:8787;
+                             # M5 v2d: OpenAI-совместимый API только на 127.0.0.1:8787;
                              # /v1/models, чат SSE, tools/tool_calls, строгий tool_choice,
-                             # JSON-грамматика и /v1/completions (stream, FIM suffix);
+                             # JSON-грамматика, n=1..8 и /v1/completions (stream, FIM);
                              # без аккаунтов; base URL для IDE-клиентов —
                              # http://127.0.0.1:8787/v1
 cargo run --release -p dinet-openai --features p2p -- --swarm --swarm-peer 127.0.0.1:9888
