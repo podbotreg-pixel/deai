@@ -1,4 +1,4 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2d).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2e).
 //!
 //! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
 //! SSE-стриминг, `tools`/`tool_calls`), `POST /v1/completions` (сырой
@@ -14,7 +14,9 @@
 //! провенанс `dinet.network`. v2c: `tool_choice` `required`/именованный,
 //! `response_format=json_object` ограничен настоящей GBNF-грамматикой
 //! llama.cpp. v2d: `n` 1..=8 — варианты считаются последовательно и
-//! локально (рой не спрашивается), usage суммируется честно. Embeddings —
+//! локально (рой не спрашивается), usage суммируется честно. v2e: выбор
+//! узла роя по локальной подписанной репутации; `quality` в `/v1/models`
+//! честно `null`, пока качество удалённых моделей не измерено. Embeddings —
 //! дальше. Неподдержанное отклоняется явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
@@ -265,6 +267,9 @@ pub struct SwarmOutcome {
     pub peer: String,
     pub model: String,
     pub backend: String,
+    /// Как выбран этот узел: `broadcast`, `reputation` или
+    /// `broadcast-discovery` (в режиме репутации ещё не было известных).
+    pub selected_by: String,
 }
 
 /// Чем закончилась попытка спросить рой для одного HTTP-запроса.
@@ -286,10 +291,12 @@ impl SwarmAttempt {
         match self {
             SwarmAttempt::Off => None,
             SwarmAttempt::Used(o) => Some(format!(
-                "{{\"network\":\"swarm\",\"peer\":{},\"model\":{},\"backend\":{}}}",
+                "{{\"network\":\"swarm\",\"peer\":{},\"model\":{},\"backend\":{},\
+                 \"selected_by\":{}}}",
                 json_str(&o.peer),
                 json_str(&o.model),
-                json_str(&o.backend)
+                json_str(&o.backend),
+                json_str(&o.selected_by)
             )),
             SwarmAttempt::Fallback(reason) => Some(format!(
                 "{{\"network\":\"local-fallback\",\"reason\":{}}}",
@@ -448,6 +455,27 @@ impl Shared {
         false
     }
 
+    /// Режим выбора узла; без сети — `off`.
+    fn selection_label(&self) -> &'static str {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return h.selection_label();
+            }
+        }
+        "off"
+    }
+
+    fn known_servers(&self) -> usize {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return h.known_servers();
+            }
+        }
+        0
+    }
+
     fn authorized(&self, req: &Request) -> bool {
         let Some(expected) = self.cfg.token.as_deref() else {
             return true;
@@ -490,11 +518,14 @@ impl Shared {
     pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
             return Reply::Json(Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2d\",\
-                 \"model\":{},\"network\":{},\"swarm_serve\":{}}}",
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2e\",\
+                 \"model\":{},\"network\":{},\"swarm_serve\":{},\
+                 \"selection\":{},\"known_servers\":{}}}",
                 json_str(&self.cfg.model_name),
                 json_str(self.network_label()),
-                self.serve_label()
+                self.serve_label(),
+                json_str(self.selection_label()),
+                self.known_servers()
             )));
         }
         if !self.authorized(req) {
@@ -543,13 +574,16 @@ impl Shared {
         format!(
             "{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"dinet\",\
              \"dinet\":{{\"backend\":{},\"prompt_mode\":{},\"network\":{},\
-             \"swarm_serve\":{}}}}}",
+             \"swarm_serve\":{},\"selection\":{},\"known_servers\":{},\
+             \"cost\":0,\"quality\":null,\"quality_source\":\"not-measured\"}}}}",
             json_str(&self.cfg.model_name),
             self.created,
             json_str(backend),
             json_str(prompt_mode),
             json_str(self.network_label()),
-            self.serve_label()
+            self.serve_label(),
+            json_str(self.selection_label()),
+            self.known_servers()
         )
     }
 
@@ -3692,6 +3726,15 @@ mod tests {
         assert!(list.body.contains("\"id\":\"toy-v0\""), "{}", list.body);
         assert!(list.body.contains("\"backend\":\"toy\""), "{}", list.body);
         assert!(list.body.contains("\"network\":\"off\""), "{}", list.body);
+        assert!(list.body.contains("\"selection\":\"off\""), "{}", list.body);
+        assert!(list.body.contains("\"known_servers\":0"), "{}", list.body);
+        assert!(list.body.contains("\"cost\":0"), "{}", list.body);
+        assert!(list.body.contains("\"quality\":null"), "{}", list.body);
+        assert!(
+            list.body.contains("\"quality_source\":\"not-measured\""),
+            "{}",
+            list.body
+        );
 
         let locked = Shared::new(
             Backend::Toy(ToyChatModel::default()),
@@ -3939,8 +3982,10 @@ mod tests {
         let shared = toy();
         let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        assert!(health.body.contains("\"api\":\"v2d\""), "{}", health.body);
+        assert!(health.body.contains("\"api\":\"v2e\""), "{}", health.body);
         assert!(health.body.contains("\"network\":\"off\""), "{}", health.body);
+        assert!(health.body.contains("\"selection\":\"off\""), "{}", health.body);
+        assert!(health.body.contains("\"known_servers\":0"), "{}", health.body);
         let unknown = json_reply(shared.handle(&req("GET", "/v1/nope", "")));
         assert_eq!(unknown.status, 404);
         assert!(unknown.body.contains("неизвестный маршрут"), "{}", unknown.body);
@@ -4042,10 +4087,12 @@ mod tests {
             peer: "0011223344556677".to_string(),
             model: "remote".to_string(),
             backend: "llama.cpp".to_string(),
+            selected_by: "reputation".to_string(),
         });
         let net = used.net_json().expect("swarm provenance");
         assert!(net.contains("\"network\":\"swarm\""), "{net}");
         assert!(net.contains("\"peer\":\"0011223344556677\""), "{net}");
+        assert!(net.contains("\"selected_by\":\"reputation\""), "{net}");
 
         let fallback = SwarmAttempt::Fallback("timeout".to_string());
         let net = fallback.net_json().expect("fallback provenance");
