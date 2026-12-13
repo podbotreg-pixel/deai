@@ -1,4 +1,4 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2e).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2f).
 //!
 //! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
 //! SSE-стриминг, `tools`/`tool_calls`), `POST /v1/completions` (сырой
@@ -16,7 +16,9 @@
 //! llama.cpp. v2d: `n` 1..=8 — варианты считаются последовательно и
 //! локально (рой не спрашивается), usage суммируется честно. v2e: выбор
 //! узла роя по локальной подписанной репутации; `quality` в `/v1/models`
-//! честно `null`, пока качество удалённых моделей не измерено. Embeddings —
+//! честно `null`, пока качество удалённых моделей не измерено. v2f:
+//! опциональный обмен подписанными снапшотами наблюдений (`--rep-gossip`)
+//! с потолками вклада; измеренное качество — дальше. Embeddings —
 //! дальше. Неподдержанное отклоняется явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
@@ -476,6 +478,36 @@ impl Shared {
         0
     }
 
+    fn rep_gossip_label(&self) -> bool {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return h.gossip_enabled();
+            }
+        }
+        false
+    }
+
+    fn gossip_reporters(&self) -> usize {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return h.gossip_reporters();
+            }
+        }
+        0
+    }
+
+    fn gossip_peers(&self) -> usize {
+        #[cfg(feature = "p2p")]
+        if let Some(h) = &self.swarm {
+            if h.ask_enabled() {
+                return h.gossip_peers();
+            }
+        }
+        0
+    }
+
     fn authorized(&self, req: &Request) -> bool {
         let Some(expected) = self.cfg.token.as_deref() else {
             return true;
@@ -518,14 +550,18 @@ impl Shared {
     pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
             return Reply::Json(Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2e\",\
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2f\",\
                  \"model\":{},\"network\":{},\"swarm_serve\":{},\
-                 \"selection\":{},\"known_servers\":{}}}",
+                 \"selection\":{},\"known_servers\":{},\"rep_gossip\":{},\
+                 \"gossip_reporters\":{},\"gossip_peers\":{}}}",
                 json_str(&self.cfg.model_name),
                 json_str(self.network_label()),
                 self.serve_label(),
                 json_str(self.selection_label()),
-                self.known_servers()
+                self.known_servers(),
+                self.rep_gossip_label(),
+                self.gossip_reporters(),
+                self.gossip_peers()
             )));
         }
         if !self.authorized(req) {
@@ -575,6 +611,7 @@ impl Shared {
             "{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"dinet\",\
              \"dinet\":{{\"backend\":{},\"prompt_mode\":{},\"network\":{},\
              \"swarm_serve\":{},\"selection\":{},\"known_servers\":{},\
+             \"rep_gossip\":{},\"gossip_reporters\":{},\"gossip_peers\":{},\
              \"cost\":0,\"quality\":null,\"quality_source\":\"not-measured\"}}}}",
             json_str(&self.cfg.model_name),
             self.created,
@@ -583,7 +620,10 @@ impl Shared {
             json_str(self.network_label()),
             self.serve_label(),
             json_str(self.selection_label()),
-            self.known_servers()
+            self.known_servers(),
+            self.rep_gossip_label(),
+            self.gossip_reporters(),
+            self.gossip_peers()
         )
     }
 
@@ -3728,6 +3768,9 @@ mod tests {
         assert!(list.body.contains("\"network\":\"off\""), "{}", list.body);
         assert!(list.body.contains("\"selection\":\"off\""), "{}", list.body);
         assert!(list.body.contains("\"known_servers\":0"), "{}", list.body);
+        assert!(list.body.contains("\"rep_gossip\":false"), "{}", list.body);
+        assert!(list.body.contains("\"gossip_reporters\":0"), "{}", list.body);
+        assert!(list.body.contains("\"gossip_peers\":0"), "{}", list.body);
         assert!(list.body.contains("\"cost\":0"), "{}", list.body);
         assert!(list.body.contains("\"quality\":null"), "{}", list.body);
         assert!(
@@ -3982,10 +4025,12 @@ mod tests {
         let shared = toy();
         let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        assert!(health.body.contains("\"api\":\"v2e\""), "{}", health.body);
+        assert!(health.body.contains("\"api\":\"v2f\""), "{}", health.body);
         assert!(health.body.contains("\"network\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"selection\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"known_servers\":0"), "{}", health.body);
+        assert!(health.body.contains("\"rep_gossip\":false"), "{}", health.body);
+        assert!(health.body.contains("\"gossip_reporters\":0"), "{}", health.body);
         let unknown = json_reply(shared.handle(&req("GET", "/v1/nope", "")));
         assert_eq!(unknown.status, 404);
         assert!(unknown.body.contains("неизвестный маршрут"), "{}", unknown.body);

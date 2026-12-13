@@ -42,6 +42,9 @@ pub const CH_CARRIER: u8 = 11;
 /// Инференс роя: локальный OpenAI-сервер спрашивает узлы с моделью
 /// (InferAsk/InferReply; только при явном --swarm).
 pub const CH_INFER: u8 = 12;
+/// Репутация роя: обмен подписанными снапшотами наблюдений
+/// (RepGossip; только при явном --rep-gossip).
+pub const CH_REP: u8 = 13;
 
 pub trait Transport {
     /// `to = None` → broadcast (все прочие узлы).

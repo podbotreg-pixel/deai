@@ -59,6 +59,9 @@ pub const MAX_REG_OFFER: usize = 4 * 1024 * 1024;
 pub const MAX_INFER_ASK_PAYLOAD: usize = 128 * 1024;
 /// Инференс роя: тело ответа (сгенерированный текст + статистика).
 pub const MAX_INFER_REPLY_PAYLOAD: usize = 256 * 1024;
+/// Обмен репутацией: подписанный снапшот наблюдений узла (JSON, обычно
+/// сотни байт). Потолок совпадает с потолком файла на диске.
+pub const MAX_REP_GOSSIP_PAYLOAD: usize = 64 * 1024;
 pub const DEFAULT_FRAME_LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +199,9 @@ pub enum MsgType {
     InferAsk = 0x5E,
     /// Инференс роя: ответ узла на InferAsk.
     InferReply = 0x5F,
+    /// Обмен репутацией: собственный подписанный снапшот наблюдений
+    /// узла за узлами-серверами (JSON-тело, см. dinet-openai).
+    RepGossip = 0x60,
 }
 
 impl MsgType {
@@ -233,6 +239,7 @@ impl MsgType {
             0x5D => MsgType::EraBar,
             0x5E => MsgType::InferAsk,
             0x5F => MsgType::InferReply,
+            0x60 => MsgType::RepGossip,
             _ => return None,
         })
     }
@@ -246,6 +253,7 @@ impl MsgType {
             MsgType::InfoBody => MAX_INFO_BODY,
             MsgType::InferAsk => MAX_INFER_ASK_PAYLOAD,
             MsgType::InferReply => MAX_INFER_REPLY_PAYLOAD,
+            MsgType::RepGossip => MAX_REP_GOSSIP_PAYLOAD,
             _ => DEFAULT_FRAME_LIMIT,
         }
     }
@@ -318,6 +326,9 @@ pub enum Payload {
     InferAsk { req_id: [u8; 16], body: Vec<u8> },
     /// Инференс роя: ответ; `ok=false` — body содержит текст ошибки.
     InferReply { req_id: [u8; 16], ok: bool, body: Vec<u8> },
+    /// Обмен репутацией: полный подписанный снапшот узла (те же байты,
+    /// что лежат в `*.rep.json`). Протокол тело не интерпретирует.
+    RepGossip { body: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -514,6 +525,9 @@ fn encode_payload(p: &Payload) -> Vec<u8> {
         Payload::InferReply { req_id, ok, body } => {
             e.bytes(T_REQ_ID, req_id);
             e.bool(T_OK, *ok);
+            e.bytes(T_BODY, body);
+        }
+        Payload::RepGossip { body } => {
             e.bytes(T_BODY, body);
         }
     }
@@ -827,6 +841,9 @@ fn decode_payload(mt: MsgType, b: &[u8]) -> Result<Payload, ProtoError> {
             ok: d.bool(T_OK)?,
             body: d.bytes(T_BODY, MAX_INFER_REPLY_PAYLOAD)?,
         }),
+        MsgType::RepGossip => Ok(Payload::RepGossip {
+            body: d.bytes(T_BODY, MAX_REP_GOSSIP_PAYLOAD)?,
+        }),
     }
 }
 
@@ -991,6 +1008,10 @@ mod tests {
                     ok: true,
                     body: r#"{"text":"привет","prompt_tokens":1}"#.as_bytes().to_vec(),
                 },
+            ),
+            (
+                MsgType::RepGossip,
+                Payload::RepGossip { body: br#"{"v":1,"peers":[]}"#.to_vec() },
             ),
         ];
         for (mt, p) in cases {

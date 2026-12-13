@@ -64,7 +64,7 @@ smoke: Qwen2.5-3B — 9/9, 1.5B — 8/9, SmolLM2-135M — 2/9.
 AI-кодинг через OpenAI-совместимый API (локально, loopback, без аккаунта):
 `cargo run --release -p dinet-openai -- --model PATH.gguf`, затем base URL
 `http://127.0.0.1:8787/v1` и model id из `GET /v1/models`.
-v2e: `/v1/models`, `/v1/chat/completions` (stream → SSE,
+v2f: `/v1/models`, `/v1/chat/completions` (stream → SSE,
 `stream_options.include_usage`, `tools`/`tool_calls` через промпт-протокол,
 `tool_choice` auto/none/required/именованный,
 `response_format=json_object` через настоящую GBNF-грамматику, `n` 1..8),
@@ -77,10 +77,13 @@ Qwen2.5-1.5B, включая tool-result loop; JSON, strict tool_choice и
 (`--swarm`) и отдавать свой compute (`--swarm-serve`) — раздельные
 согласия, оба выключены по умолчанию; `--swarm-select reputation`
 выбирает известный узел по локальной подписанной репутации, иначе
-первый ответивший. При молчании роя — локальный fallback с явным
-провенансом; `quality` в `/v1/models` честно `null` (удалённое качество
-не измерено), `cost` — 0. Глобальный обмен снапшотами и оценка качества —
-v2f, IDE-клиенты — следующий шаг. Детали, curl-примеры и ограничения —
+первый ответивший; `--rep-gossip` (тоже off by default) обменивается
+подписанными снапшотами наблюдений, но чужие отчёты только предлагают
+кандидата с потолком вклада — локальная проверка всегда выше. При
+молчании роя — локальный fallback с явным провенансом; `quality` в
+`/v1/models` честно `null` (удалённое качество не измерено), `cost` — 0.
+Измеренное качество и гейт ролей — дальше; IDE-клиенты — следующий шаг.
+Детали, curl-примеры и ограничения —
 [`docs/OPENAI-API.md`](docs/OPENAI-API.md).
 
 ## Структура репозитория
@@ -113,11 +116,12 @@ crates/
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,
                       экспорт в adapter-GGUF
   dinet-llama/        llama.cpp (GGUF Q4): `LlamaChatModel` — тот же трейт `ChatModel`
-  dinet-openai/       M5 v2e: OpenAI-совместимый API на loopback (`/v1/models`,
+  dinet-openai/       M5 v2f: OpenAI-совместимый API на loopback (`/v1/models`,
                       `/v1/chat/completions` со SSE и tools/tool_calls,
                       `/v1/completions` с FIM); std-only HTTP/JSON, без аккаунтов;
                       с фичей p2p — `--swarm`/`--swarm-serve` (раздельные согласия),
-                      выбор узла по локальной репутации и fallback на локальную модель
+                      выбор узла по локальной репутации, опциональный обмен
+                      подписанными наблюдениями и fallback на локальную модель
   dinet-agent/        M2-АГЕНТ (std-only): MCP-сервер (stdio NDJSON, спека 2025-06-18)
                       поверх FS-песочницы (jail) и CLI-allowlist; capability-токены
                       READ/WRITE/DESTRUCTIVE/NETWORK; undo-журнал; анти-фишинг
@@ -196,7 +200,7 @@ cargo run -p dinet-llama --bin llamachat -- /tmp/opencode/gemma270m.gguf "При
                              # LlamaChatModel реализует ТОТ ЖЕ трейт ChatModel, что и
                              # микроязыковая сеть роя (webchat/Qt-клиент подложит её флагом)
 cargo run --release -p dinet-openai -- --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-                             # M5 v2e: OpenAI-совместимый API только на 127.0.0.1:8787;
+                             # M5 v2f: OpenAI-совместимый API только на 127.0.0.1:8787;
                              # /v1/models, чат SSE, tools/tool_calls, строгий tool_choice,
                              # JSON-грамматика, n=1..8 и /v1/completions (stream, FIM);
                              # без аккаунтов; base URL для IDE-клиентов —
@@ -205,7 +209,9 @@ cargo run --release -p dinet-openai --features p2p -- --swarm --swarm-peer 127.0
                              # то же + запросы в рой (fallback локальный); --swarm-serve
                              # отдельно включает приём чужих запросов;
                              # --swarm-select reputation — выбор по подписанному
-                             # локальному снапшоту наблюдений (рядом с --swarm-seed)
+                             # локальному снапшоту наблюдений (рядом с --swarm-seed);
+                             # --rep-gossip — обмен такими снапшотами (off by default,
+                             # чужие отчёты только предлагают кандидата с потолком)
 cargo run -p dinet-memory --bin memdemo -- ./dinet-mem
                              # REPL памяти: /remember | /ask | /forget | /stats
 # M3-ТЕЛЕФОН: то же ядро на Android (Compose UI, без аккаунтов — сборка целиком локальная):

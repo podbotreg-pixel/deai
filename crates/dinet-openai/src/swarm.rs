@@ -17,9 +17,9 @@
 use crate::{
     as_u64, json_str, parse_json, Backend, Json, SwarmAsk, SwarmOutcome, SwarmReply,
 };
-use dinet_crypto::{Ed25519Signer, Signer as _, Verifier as _};
+use dinet_crypto::{Ed25519Signer, Ed25519Verifier, Signer as _, Verifier as _};
 use dinet_node::swarm::NodeId;
-use dinet_node::transport::{Transport as _, CH_INFER};
+use dinet_node::transport::{Transport as _, CH_INFER, CH_REP};
 use dinet_p2p::{signed_frame_bytes, GossipBridge, GossipLink};
 use dinet_proto::{
     Frame, MsgType, Payload, MAX_INFER_ASK_PAYLOAD, MAX_INFER_REPLY_PAYLOAD,
@@ -95,6 +95,38 @@ const MAX_REP_LATENCY_MS: u64 = 600_000;
 const MAX_REP_TEXT: usize = 64;
 const MAX_REP_FILE: u64 = 64 * 1024;
 
+/// Обмен снапшотами (v2f): жёсткие границы, чтобы один отчёт не мог
+/// «накрутить» выбор и чтобы память не росла без предела.
+///
+/// Снапшот каждого узла — это его ЛИЧНЫЕ наблюдения. Мы принимаем не
+/// больше [`MAX_GOSSIP_CLAIM`] успехов/ошибок от одного репортёра на
+/// одного узла и ограничиваем суммарный вклад всех репортёров
+/// [`MAX_GOSSIP_SCORE`]. Голос одного бесплатного ключа не перевешивает
+/// локально проверенный ответ; сибиллы могут лишь предложить кандидата,
+/// которого мы затем сами проверяем адресным запросом.
+const MAX_GOSSIP_REPORTERS: usize = 64;
+const MAX_GOSSIP_CLAIM: u32 = 4;
+const MAX_GOSSIP_SCORE: i64 = 24;
+/// Как часто максимум публиковать свой снапшот при изменениях.
+const REP_PUB_SECS: u64 = 30;
+
+/// Проверенный чужой снапшот: чей, насколько свежий, что наблюдал.
+#[derive(Debug, Clone)]
+struct VerifiedSnapshot {
+    node: [u8; 32],
+    updated: u64,
+    peers: RepMap,
+}
+
+/// Последний подписанный снапшот каждого репортёра (в памяти, не на диске).
+#[derive(Debug, Clone)]
+struct GossipEntry {
+    updated: u64,
+    peers: RepMap,
+}
+
+type GossipMap = HashMap<[u8; 32], GossipEntry>;
+
 /// Счёт для порядка выбора: успех весит больше ошибки, но не обнуляет
 /// историю. Отрицательный счёт не запрещает попытку: лучше спросить
 /// единственного известного, чем сразу сдаться.
@@ -120,6 +152,71 @@ fn select_order(map: &RepMap) -> Vec<[u8; 32]> {
     out
 }
 
+/// Принять чужой снапшот: только строго новее того, что уже есть от
+/// этого ключа (повтор/откат не перетирает). Память ограничена
+/// [`MAX_GOSSIP_REPORTERS`]; при переполнении вытесняется самый старый.
+fn merge_gossip(map: &mut GossipMap, node: [u8; 32], snap: VerifiedSnapshot) {
+    if let Some(old) = map.get(&node) {
+        if old.updated >= snap.updated {
+            return;
+        }
+    }
+    if !map.contains_key(&node) && map.len() >= MAX_GOSSIP_REPORTERS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, e)| e.updated)
+            .map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(
+        node,
+        GossipEntry { updated: snap.updated, peers: snap.peers },
+    );
+}
+
+/// Положительные «услышанные» наблюдения: узел → (счёт, свежесть).
+/// Только `ok > 0` считается рекомендацией; ошибки уменьшают счёт, но
+/// сами кандидата не создают.
+fn gossip_claims(map: &GossipMap) -> HashMap<[u8; 32], (i64, u64)> {
+    let mut acc: HashMap<[u8; 32], (i64, u64)> = HashMap::new();
+    for entry in map.values() {
+        for (pk, r) in &entry.peers {
+            if r.ok == 0 {
+                continue;
+            }
+            let claim = i64::from(r.ok.min(MAX_GOSSIP_CLAIM)) * 3
+                - i64::from(r.fail.min(MAX_GOSSIP_CLAIM)) * 2;
+            let slot = acc.entry(*pk).or_insert((0, 0));
+            slot.0 = (slot.0 + claim).clamp(-MAX_GOSSIP_SCORE, MAX_GOSSIP_SCORE);
+            slot.1 = slot.1.max(entry.updated);
+        }
+    }
+    acc.retain(|_, (score, _)| *score > 0);
+    acc
+}
+
+/// Услышанные кандидаты, которых локально ещё не проверяли успешно.
+/// Локальные наблюдения всегда важнее: узел с `local_ok > 0` сюда не
+/// попадает, его место определяет [`select_order`].
+fn gossip_candidates(local: &RepMap, gossip: &GossipMap) -> Vec<[u8; 32]> {
+    let claims = gossip_claims(gossip);
+    let mut out: Vec<[u8; 32]> = claims
+        .keys()
+        .filter(|pk| local.get(*pk).map_or(0, |r| r.ok) == 0)
+        .copied()
+        .collect();
+    out.sort_by(|a, b| {
+        let ca = claims[a];
+        let cb = claims[b];
+        cb.0.cmp(&ca.0)
+            .then_with(|| cb.1.cmp(&ca.1))
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
 /// Настройки роя на один процесс. `ask` и `serve` — раздельные согласия.
 #[derive(Debug, Clone)]
 pub struct SwarmOptions {
@@ -133,6 +230,8 @@ pub struct SwarmOptions {
     pub ask: bool,
     /// Обслуживать чужие запросы (`--swarm-serve`).
     pub serve: bool,
+    /// Обмениваться подписанными снапшотами наблюдений (`--rep-gossip`).
+    pub rep_gossip: bool,
     /// Как выбирать получателя: broadcast или по локальной репутации.
     pub select: SelectMode,
     /// Сколько известных узлов максимум перебрать в режиме репутации.
@@ -162,10 +261,18 @@ pub struct SwarmHandle {
     rep_save: Mutex<()>,
     select: SelectMode,
     tries: usize,
+    /// Обмен снапшотами включён явно (`--rep-gossip`).
+    rep_gossip: bool,
+    /// Последние подписанные снапшоты других узлов (только в памяти).
+    gossip: Arc<Mutex<GossipMap>>,
+    /// Когда последний раз публиковали свой снапшот (unix, сек).
+    last_pub: AtomicU64,
 }
 
-/// Кадр на публикацию: `to = None` — broadcast, `Some` — адресная тема.
+/// Кадр на публикацию: `ch` — канал, `to = None` — broadcast,
+/// `Some` — адресная тема.
 struct OutFrame {
+    ch: u8,
     to: Option<NodeId>,
     bytes: Vec<u8>,
 }
@@ -195,6 +302,9 @@ impl SwarmHandle {
     ) -> Result<Arc<SwarmHandle>, String> {
         if !opts.ask && !opts.serve {
             return Err("swarm: нужен хотя бы --swarm или --swarm-serve".to_string());
+        }
+        if opts.rep_gossip && !opts.ask {
+            return Err("--rep-gossip: требует явного --swarm".to_string());
         }
         let seed = dinet_crypto::load_or_create_seed(&opts.seed_path)?;
         let me = NodeId::from_pubkey(&Ed25519Signer::from_seed(&seed).pubkey());
@@ -256,14 +366,29 @@ impl SwarmHandle {
             model_name,
             max_tokens_cap,
         };
+        let gossip_map: Arc<Mutex<GossipMap>> = Arc::new(Mutex::new(GossipMap::new()));
         std::thread::Builder::new()
             .name("dinet-swarm-dispatch".to_string())
             .spawn({
                 let waiters = Arc::clone(&waiters);
                 let stop = Arc::clone(&stop);
                 let last_seen = Arc::clone(&last_seen);
+                let gossip = Arc::clone(&gossip_map);
                 let serve = opts.serve;
-                move || dispatcher_loop(collect_link, waiters, ctx, serve, me, stop, last_seen)
+                let rep_gossip = opts.rep_gossip;
+                move || {
+                    dispatcher_loop(
+                        collect_link,
+                        waiters,
+                        ctx,
+                        serve,
+                        rep_gossip,
+                        gossip,
+                        me,
+                        stop,
+                        last_seen,
+                    )
+                }
             })
             .map_err(|e| format!("swarm: поток приёма: {e}"))?;
 
@@ -283,6 +408,9 @@ impl SwarmHandle {
             rep_save: Mutex::new(()),
             select: opts.select,
             tries: opts.tries.clamp(1, 4),
+            rep_gossip: opts.rep_gossip,
+            gossip: gossip_map,
+            last_pub: AtomicU64::new(0),
         }))
     }
 
@@ -307,6 +435,22 @@ impl SwarmHandle {
             .values()
             .filter(|r| r.ok > 0)
             .count()
+    }
+
+    /// Явно включён ли обмен подписанными снапшотами.
+    pub fn gossip_enabled(&self) -> bool {
+        self.rep_gossip
+    }
+
+    /// Сколько чужих подписанных снапшотов принято и хранится в памяти.
+    pub fn gossip_reporters(&self) -> usize {
+        self.gossip.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Сколько узлов имеют положительные «услышанные» наблюдения.
+    pub fn gossip_peers(&self) -> usize {
+        let map = self.gossip.lock().unwrap_or_else(|e| e.into_inner());
+        gossip_claims(&map).len()
     }
 
     /// Фактический адрес слушателя (порт 0 → выбранный ОС).
@@ -338,9 +482,17 @@ impl SwarmHandle {
         }
 
         if self.select == SelectMode::Reputation {
-            let targets = {
+            let (targets, gossip_targets) = {
                 let map = self.rep.lock().unwrap_or_else(|e| e.into_inner());
-                select_order(&map)
+                let targets = select_order(&map);
+                let mut gossip_targets = if self.rep_gossip {
+                    let heard = self.gossip.lock().unwrap_or_else(|e| e.into_inner());
+                    gossip_candidates(&map, &heard)
+                } else {
+                    Vec::new()
+                };
+                gossip_targets.retain(|pk| *pk != self.me.0);
+                (targets, gossip_targets)
             };
             if !targets.is_empty() {
                 let tries = self.tries.min(targets.len());
@@ -350,7 +502,7 @@ impl SwarmHandle {
                     .max(Duration::from_millis(50));
                 let mut last = "нет ответа".to_string();
                 for target in targets.into_iter().take(tries) {
-                    match self.ask_target(&body, target, per) {
+                    match self.ask_target(&body, target, per, "reputation") {
                         Ok(outcome) => {
                             self.save_rep();
                             return Ok(outcome);
@@ -358,19 +510,53 @@ impl SwarmHandle {
                         Err(e) => last = e,
                     }
                 }
+                // Локальные кандидаты молчат: одна попытка «услышанному»
+                // узлу. Gossip — только подсказка; проверяем сами, а не
+                // верим отчёту. Вклад ограничен, локальные всегда выше.
+                if let Some(target) = gossip_targets.first() {
+                    match self.ask_target(&body, *target, per, "gossip") {
+                        Ok(outcome) => {
+                            self.save_rep();
+                            return Ok(outcome);
+                        }
+                        Err(e) => last = format!("{last}; gossip: {e}"),
+                    }
+                }
                 self.save_rep();
                 return Err(format!(
                     "репутация: {tries} известных узлов не ответили ({last})"
                 ));
             }
+            if let Some(target) = gossip_targets.first() {
+                // Локально никого не знаем, но есть подписанная подсказка:
+                // половина бюджета — адресная проверка, остаток — разведка.
+                let per = (self.timeout / 2).max(Duration::from_millis(50));
+                match self.ask_target(&body, *target, per, "gossip") {
+                    Ok(outcome) => {
+                        self.save_rep();
+                        return Ok(outcome);
+                    }
+                    Err(e) => {
+                        let result = self.ask_broadcast(
+                            &body,
+                            "broadcast-discovery",
+                            self.timeout.saturating_sub(per),
+                        );
+                        self.save_rep();
+                        return result.map_err(|e2| {
+                            format!("gossip: {e}; разведка: {e2}")
+                        });
+                    }
+                }
+            }
             // Узлов ещё не знаем: одна разведка broadcast, чтобы выучить
             // первого ответившего; следующий запрос уже адресный.
-            let result = self.ask_broadcast(&body, "broadcast-discovery");
+            let result = self.ask_broadcast(&body, "broadcast-discovery", self.timeout);
             self.save_rep();
             return result;
         }
 
-        let result = self.ask_broadcast(&body, "broadcast");
+        let result = self.ask_broadcast(&body, "broadcast", self.timeout);
         self.save_rep();
         result
     }
@@ -380,6 +566,7 @@ impl SwarmHandle {
         body: &str,
         target: [u8; 32],
         timeout: Duration,
+        label: &'static str,
     ) -> Result<SwarmOutcome, String> {
         let req_id = self.new_req_id();
         let frame = signed_frame_bytes(
@@ -397,7 +584,7 @@ impl SwarmHandle {
             frame,
             Some(NodeId::from_bytes(target)),
             timeout,
-            "reputation",
+            label,
         );
         self.waiters
             .lock()
@@ -410,6 +597,7 @@ impl SwarmHandle {
         &self,
         body: &str,
         label: &'static str,
+        timeout: Duration,
     ) -> Result<SwarmOutcome, String> {
         let req_id = self.new_req_id();
         let frame = signed_frame_bytes(
@@ -422,7 +610,7 @@ impl SwarmHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(req_id, tx);
-        let result = self.exchange(&rx, frame, None, self.timeout, label);
+        let result = self.exchange(&rx, frame, None, timeout, label);
         self.waiters
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -442,7 +630,7 @@ impl SwarmHandle {
     ) -> Result<SwarmOutcome, String> {
         let start = Instant::now();
         self.out_tx
-            .send(OutFrame { to, bytes: frame.clone() })
+            .send(OutFrame { ch: CH_INFER, to, bytes: frame.clone() })
             .map_err(|_| "сетевой поток роя остановлен".to_string())?;
         let deadline = start + timeout;
         let retry_after = (timeout / 3).max(Duration::from_millis(50));
@@ -498,7 +686,11 @@ impl SwarmHandle {
                     // Первый кадр мог потеряться до установления
                     // gossipsub-меша. Тот же req_id: responder отбросит
                     // дубликат.
-                    let _ = self.out_tx.send(OutFrame { to, bytes: frame.clone() });
+                    let _ = self.out_tx.send(OutFrame {
+                        ch: CH_INFER,
+                        to,
+                        bytes: frame.clone(),
+                    });
                     retried = true;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -538,11 +730,37 @@ impl SwarmHandle {
             let guard = self.rep.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
         };
-        if let Err(e) = save_snapshot_file(&self.rep_path, &self.seed, &map) {
-            eprintln!(
-                "[openai] swarm: снапшот репутации {}: {e}",
-                self.rep_path.display()
-            );
+        let body = match save_snapshot_file(&self.rep_path, &self.seed, &map) {
+            Ok(body) => body,
+            Err(e) => {
+                eprintln!(
+                    "[openai] swarm: снапшот репутации {}: {e}",
+                    self.rep_path.display()
+                );
+                return;
+            }
+        };
+        if !self.rep_gossip || map.values().all(|r| r.ok == 0) {
+            return;
+        }
+        // Свой снапшот публикуем не чаще REP_PUB_SECS: наблюдатели
+        // обновляются пачками, а не на каждый HTTP-запрос.
+        let now = now_secs();
+        let last = self.last_pub.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < REP_PUB_SECS && last != 0 {
+            return;
+        }
+        let frame = signed_frame_bytes(
+            &Ed25519Signer::from_seed(&self.seed),
+            MsgType::RepGossip,
+            Payload::RepGossip { body: body.into_bytes() },
+        );
+        match frame {
+            Ok(bytes) => {
+                self.last_pub.store(now, Ordering::Relaxed);
+                let _ = self.out_tx.send(OutFrame { ch: CH_REP, to: None, bytes });
+            }
+            Err(e) => eprintln!("[openai] swarm: подпись gossip-снапшота: {e}"),
         }
     }
 
@@ -603,7 +821,7 @@ fn sender_loop(
             last_seen.store(now_secs(), Ordering::Relaxed);
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(f) => bridge.send_frame(CH_INFER, f.to, f.bytes),
+            Ok(f) => bridge.send_frame(f.ch, f.to, f.bytes),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -611,18 +829,53 @@ fn sender_loop(
 }
 
 /// Приём `CH_INFER`: ответы будят ожидающих, запросы уходят responder'ам.
+/// При `--rep-gossip` тот же цикл принимает `CH_REP`: проверяет подпись
+/// снапшота его же ключом и хранит последний от каждого репортёра.
 #[allow(clippy::too_many_arguments)]
 fn dispatcher_loop(
     mut link: GossipLink,
     waiters: Arc<Mutex<HashMap<[u8; 16], mpsc::Sender<RemoteReply>>>>,
     ctx: ResponderCtx,
     serve: bool,
+    rep_gossip: bool,
+    gossip: Arc<Mutex<GossipMap>>,
     me: NodeId,
     stop: Arc<AtomicBool>,
     last_seen: Arc<AtomicU64>,
 ) {
     let mut seen: HashSet<([u8; 32], [u8; 16])> = HashSet::new();
     while !stop.load(Ordering::Relaxed) {
+        if rep_gossip {
+            for raw in link.collect(CH_REP, me) {
+                let Ok(frame) = Frame::decode(&raw) else {
+                    continue;
+                };
+                let Payload::RepGossip { body } = frame.payload else {
+                    continue;
+                };
+                if frame.sender == me.0 {
+                    continue; // своё эхо не нужно
+                }
+                match verify_snapshot(&body) {
+                    // Снапшот обязан быть подписан тем же ключом, что и
+                    // кадр: чужой снапшот нельзя переслать как свой.
+                    Ok(snap) if snap.node == frame.sender => {
+                        let mut map = gossip.lock().unwrap_or_else(|e| e.into_inner());
+                        merge_gossip(&mut map, snap.node, snap);
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "[openai] swarm: gossip от {} подписан другим ключом",
+                            short_peer(&frame.sender)
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "[openai] swarm: gossip-снапшот от {}: {e}",
+                        short_peer(&frame.sender)
+                    ),
+                }
+            }
+        }
         for raw in link.collect(CH_INFER, me) {
             last_seen.store(now_secs(), Ordering::Relaxed);
             let Ok(frame) = Frame::decode(&raw) else {
@@ -757,6 +1010,7 @@ fn publish_reply(
     match frame {
         Ok(bytes) => {
             let _ = out_tx.send(OutFrame {
+                ch: CH_INFER,
                 to: Some(NodeId::from_bytes(to)),
                 bytes,
             });
@@ -854,12 +1108,9 @@ fn snapshot_payload(node_hex: &str, updated: u64, peers: &RepMap) -> String {
     out
 }
 
-/// Атомарная запись: tmp + rename, чтобы падение не оставило половину файла.
-fn save_snapshot_file(
-    path: &Path,
-    seed: &[u8; 32],
-    peers: &RepMap,
-) -> Result<(), String> {
+/// Подписать снапшот своим ключом. Возвращает те же байты, что лягут в
+/// файл и (при `--rep-gossip`) уйдут кадром `RepGossip`.
+fn signed_snapshot(seed: &[u8; 32], peers: &RepMap) -> String {
     let signer = Ed25519Signer::from_seed(seed);
     let node_hex = hex_encode(&signer.pubkey());
     let payload = snapshot_payload(&node_hex, now_secs(), peers);
@@ -869,10 +1120,21 @@ fn save_snapshot_file(
     body.push_str(",\"sig\":\"");
     body.push_str(&hex_encode(&sig));
     body.push_str("\"}");
+    body
+}
+
+/// Атомарная запись: tmp + rename, чтобы падение не оставило половину файла.
+fn save_snapshot_file(
+    path: &Path,
+    seed: &[u8; 32],
+    peers: &RepMap,
+) -> Result<String, String> {
+    let body = signed_snapshot(seed, peers);
     let tmp = path.with_extension("rep.tmp");
     fs::write(&tmp, body.as_bytes())
         .map_err(|e| format!("запись {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(body)
 }
 
 fn field_u64(item: &Json, name: &str) -> Result<u64, String> {
@@ -891,21 +1153,17 @@ fn field_text(item: &Json, name: &str) -> Result<String, String> {
     }
 }
 
-/// Загрузить и проверить снапшот. Нет файла — пустая карта, не ошибка.
-/// Битая подпись/чужой узел/мусор — ошибка; вызывающий начинает с пустой.
-fn load_snapshot_file(path: &Path, seed: &[u8; 32]) -> Result<RepMap, String> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RepMap::new())
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if meta.len() > MAX_REP_FILE {
-        return Err(format!("файл {} Б больше потолка {MAX_REP_FILE}", meta.len()));
+/// Проверить снапшот по его собственной подписи (ключ берётся из поля
+/// `node`). Используется и для файла, и для gossip-кадров: чужие байты
+/// не доверяются, пока сходится ed25519-подпись и все потолки.
+fn verify_snapshot(bytes: &[u8]) -> Result<VerifiedSnapshot, String> {
+    if bytes.len() as u64 > MAX_REP_FILE {
+        return Err(format!(
+            "снапшот {} Б больше потолка {MAX_REP_FILE}",
+            bytes.len()
+        ));
     }
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text = std::str::from_utf8(&bytes)
+    let text = std::str::from_utf8(bytes)
         .map_err(|e| format!("не UTF-8: {e}"))?;
     let root = parse_json(text)?;
     if root.as_object().is_none() {
@@ -914,15 +1172,13 @@ fn load_snapshot_file(path: &Path, seed: &[u8; 32]) -> Result<RepMap, String> {
     if root.get("v").and_then(as_u64) != Some(1) {
         return Err("версия снапшота не 1".to_string());
     }
-    let signer = Ed25519Signer::from_seed(seed);
-    let node_hex = hex_encode(&signer.pubkey());
     let stored_node = root
         .get("node")
         .and_then(Json::as_str)
         .ok_or("node: нужна строка")?;
-    if stored_node != node_hex {
-        return Err("снапшот другого узла (seed не совпадает)".to_string());
-    }
+    let node: [u8; 32] =
+        hex_decode(stored_node).ok_or("node: нужно 32 байта hex")?;
+    let node_hex = hex_encode(&node);
     let updated = root.get("updated").and_then(as_u64).ok_or("updated")?;
     let arr = root
         .get("peers")
@@ -969,10 +1225,35 @@ fn load_snapshot_file(path: &Path, seed: &[u8; 32]) -> Result<RepMap, String> {
         .ok_or("sig: нужна строка")?;
     let sig: [u8; 64] =
         hex_decode(sig_text).ok_or("sig: нужно 64 байта hex")?;
-    if !signer.verify(payload.as_bytes(), &sig) {
+    let verifier = Ed25519Verifier::new(node)
+        .ok_or("node: не публичный ключ ed25519")?;
+    if !verifier.verify(payload.as_bytes(), &sig) {
         return Err("подпись не сходится".to_string());
     }
-    Ok(map)
+    Ok(VerifiedSnapshot { node, updated, peers: map })
+}
+
+/// Загрузить и проверить снапшот этого узла. Нет файла — пустая карта,
+/// не ошибка. Битая подпись/чужой узел/мусор — ошибка; вызывающий
+/// начинает с пустой.
+fn load_snapshot_file(path: &Path, seed: &[u8; 32]) -> Result<RepMap, String> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepMap::new())
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if meta.len() > MAX_REP_FILE {
+        return Err(format!("файл {} Б больше потолка {MAX_REP_FILE}", meta.len()));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let snap = verify_snapshot(&bytes)?;
+    let signer = Ed25519Signer::from_seed(seed);
+    if snap.node != signer.pubkey() {
+        return Err("снапшот другого узла (seed не совпадает)".to_string());
+    }
+    Ok(snap.peers)
 }
 
 #[cfg(test)]
@@ -1082,5 +1363,119 @@ mod tests {
             .expect("missing ok")
             .is_empty());
         fs::remove_file(&path).ok();
+    }
+
+    fn peer(ok: u32, fail: u32) -> PeerRep {
+        PeerRep {
+            ok,
+            fail,
+            last_ok: 100,
+            latency_ms: 10,
+            model: "m".to_string(),
+            backend: "b".to_string(),
+        }
+    }
+
+    #[test]
+    fn foreign_snapshot_verifies_only_with_its_own_signature() {
+        let seed = [9u8; 32];
+        let node = Ed25519Signer::from_seed(&seed).pubkey();
+        let mut map = RepMap::new();
+        map.insert([3u8; 32], peer(2, 0));
+        let body = signed_snapshot(&seed, &map);
+        let snap = verify_snapshot(body.as_bytes()).expect("чужой снапшот ок");
+        assert_eq!(snap.node, node);
+        assert_eq!(snap.peers, map);
+
+        let tampered = body.replacen("\"ok\":2", "\"ok\":7", 1);
+        let err = verify_snapshot(tampered.as_bytes()).expect_err("подмена");
+        assert!(err.contains("подпись"), "{err}");
+
+        // Файл этого узла не принимается как «наш» при другом seed.
+        let path = temp_path("foreign.rep.json");
+        fs::write(&path, body.as_bytes()).expect("write");
+        assert!(load_snapshot_file(&path, &[4u8; 32]).is_err());
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn gossip_merge_keeps_latest_and_rejects_rollback() {
+        let mut heard = GossipMap::new();
+        let mut newer = RepMap::new();
+        newer.insert([1u8; 32], peer(2, 0));
+        merge_gossip(
+            &mut heard,
+            [7u8; 32],
+            VerifiedSnapshot { node: [7u8; 32], updated: 200, peers: newer.clone() },
+        );
+        let mut older = RepMap::new();
+        older.insert([2u8; 32], peer(9, 0));
+        merge_gossip(
+            &mut heard,
+            [7u8; 32],
+            VerifiedSnapshot { node: [7u8; 32], updated: 100, peers: older },
+        );
+        assert_eq!(heard[&[7u8; 32]].updated, 200);
+        assert_eq!(heard[&[7u8; 32]].peers, newer, "старый отчёт не перетирает");
+
+        // Повтор с тем же updated — не повод менять карту.
+        let mut same = RepMap::new();
+        same.insert([3u8; 32], peer(1, 0));
+        merge_gossip(
+            &mut heard,
+            [7u8; 32],
+            VerifiedSnapshot { node: [7u8; 32], updated: 200, peers: same },
+        );
+        assert_eq!(heard[&[7u8; 32]].peers, newer);
+    }
+
+    #[test]
+    fn gossip_claims_are_capped_and_local_wins() {
+        let local: RepMap = [( [1u8; 32], peer(1, 0) )].into_iter().collect();
+        let mut heard = GossipMap::new();
+        // Один репортёр заявляет огромные числа: вклад обрезается.
+        let mut huge = RepMap::new();
+        huge.insert([1u8; 32], peer(1_000_000, 0));
+        huge.insert([2u8; 32], peer(1_000_000, 0));
+        heard.insert([10u8; 32], GossipEntry { updated: 10, peers: huge });
+        let claims = gossip_claims(&heard);
+        assert_eq!(claims[&[2u8; 32]].0, 12, "4 ok × 3");
+        assert_eq!(
+            gossip_candidates(&local, &heard),
+            vec![[2u8; 32]],
+            "локально проверенный узел не дублируется gossip-кандидатом"
+        );
+
+        // Десять бесплатных ключей не могут поднять вклад выше потолка.
+        let mut sybil = GossipMap::new();
+        for i in 0..10u8 {
+            let mut m = RepMap::new();
+            m.insert([2u8; 32], peer(1_000_000, 0));
+            sybil.insert([20 + i; 32], GossipEntry { updated: 5, peers: m });
+        }
+        assert_eq!(gossip_claims(&sybil)[&[2u8; 32]].0, MAX_GOSSIP_SCORE);
+    }
+
+    #[test]
+    fn gossip_merge_evicts_oldest_reporter_at_cap() {
+        let mut heard = GossipMap::new();
+        for i in 0..MAX_GOSSIP_REPORTERS as u64 {
+            let mut m = RepMap::new();
+            m.insert([1u8; 32], peer(1, 0));
+            heard.insert(
+                [i as u8; 32],
+                GossipEntry { updated: i, peers: m },
+            );
+        }
+        let mut m = RepMap::new();
+        m.insert([2u8; 32], peer(1, 0));
+        merge_gossip(
+            &mut heard,
+            [250u8; 32],
+            VerifiedSnapshot { node: [250u8; 32], updated: 999, peers: m },
+        );
+        assert_eq!(heard.len(), MAX_GOSSIP_REPORTERS);
+        assert!(!heard.contains_key(&[0u8; 32]), "самый старый вытеснен");
+        assert!(heard.contains_key(&[250u8; 32]));
     }
 }

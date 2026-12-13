@@ -29,6 +29,7 @@ struct Args {
     token: Option<String>,
     swarm: bool,
     swarm_serve: bool,
+    rep_gossip: bool,
     swarm_listen: String,
     swarm_peers: Vec<String>,
     swarm_timeout_ms: u64,
@@ -65,6 +66,7 @@ impl Default for Args {
             token: None,
             swarm: false,
             swarm_serve: false,
+            rep_gossip: false,
             swarm_listen: DEFAULT_SWARM_LISTEN.to_string(),
             swarm_peers: Vec::new(),
             swarm_timeout_ms: DEFAULT_SWARM_TIMEOUT_MS,
@@ -77,7 +79,7 @@ impl Default for Args {
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v2e (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v2f (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -98,6 +100,8 @@ fn usage() -> &'static str {
        --swarm-select MODE broadcast (первый ответивший) | reputation (по локальной\n\
                            подписанной репутации; известных нет — одна разведка)\n\
        --swarm-tries N     сколько известных узлов перебрать в reputation, 1..4 (2)\n\
+       --rep-gossip        обмениваться подписанными снапшотами наблюдений\n\
+                           (канал 13, нужен --swarm; по умолчанию выкл)\n\
        --swarm-listen ADDR мост: ip:порт или multiaddr (/ip4/127.0.0.1/tcp/0)\n\
        --swarm-peer ADDR   явный сосед, можно повторять (mDNS тоже работает)\n\
        --swarm-timeout-ms N ожидание ответа роя, 100..600000 (15000)\n\
@@ -193,6 +197,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--swarm" => args.swarm = true,
             "--swarm-serve" => args.swarm_serve = true,
+            "--rep-gossip" => args.rep_gossip = true,
             "--swarm-listen" => {
                 args.swarm_listen = it.next().ok_or("--swarm-listen: нет значения")?;
             }
@@ -259,6 +264,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if !(1..=4).contains(&args.swarm_tries) {
         return Err("--swarm-tries: допустимо 1..4".to_string());
+    }
+    if args.rep_gossip && !args.swarm {
+        return Err("--rep-gossip: требует явного --swarm".to_string());
     }
     Ok(args)
 }
@@ -333,6 +341,7 @@ fn run(args: Args) -> Result<(), String> {
             peers: args.swarm_peers.clone(),
             ask: args.swarm,
             serve: args.swarm_serve,
+            rep_gossip: args.rep_gossip,
             select: dinet_openai::swarm::SelectMode::parse(&args.swarm_select)?,
             tries: args.swarm_tries,
             timeout: std::time::Duration::from_millis(args.swarm_timeout_ms),
@@ -349,13 +358,15 @@ fn run(args: Args) -> Result<(), String> {
             handle.listen_addr()
         );
         eprintln!(
-            "[openai] swarm: запросы в рой {}; приём чужих запросов {}; выбор {}",
+            "[openai] swarm: запросы в рой {}; приём чужих запросов {}; выбор {}; \
+             обмен наблюдениями {}",
             if args.swarm { "ВКЛ" } else { "выкл" },
             if args.swarm_serve { "ВКЛ" } else { "выкл" },
             match args.swarm_select.as_str() {
                 "reputation" => format!("репутация (до {} узлов)", args.swarm_tries),
                 _ => "broadcast (первый ответивший)".to_string(),
-            }
+            },
+            if args.rep_gossip { "ВКЛ" } else { "выкл" }
         );
         Shared::with_swarm(backend, cfg, handle)
     } else {
@@ -366,7 +377,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v2e: http://{addr}/v1");
+    eprintln!("[openai] DI-NET OpenAI API v2f: http://{addr}/v1");
     eprintln!(
         "[openai] модель: {model_name}; сеть: {}; приём роя: {}; loopback-only",
         if args.swarm { "swarm" } else { "off" },

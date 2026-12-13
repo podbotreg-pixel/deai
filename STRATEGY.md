@@ -575,7 +575,7 @@ design partners, один-два убедительных сценария и д
 - [x] Consent-UI для вклада (off by default): Android/Qt — тумблер,
   флаг «рой:consent_net» durable, гейт в ядре `net_tick`; webchat — сеть
   только явным `--net`.
-- [x] OpenAI-совместимый API v0/v2e (`dinet-openai`, `docs/OPENAI-API.md`):
+- [x] OpenAI-совместимый API v0/v2f (`dinet-openai`, `docs/OPENAI-API.md`):
   loopback `/v1/models`; `/v1/chat/completions` без стрима и со SSE
   (`stream_options.include_usage`, `[DONE]`); `/v1/completions` с сырым
   промптом, `suffix`/FIM и стримом; bearer-токен, per-request
@@ -609,9 +609,16 @@ design partners, один-два убедительных сценария и д
   локальный fallback. Наблюдения лежат в подписанном ed25519 снапшоте
   рядом с seed и переживают рестарт; подмена отвергается. `/v1/models`
   показывает `selection`, `known_servers`, `cost:0`, а `quality` честно
-  `null` — качество удалённых моделей не измерено. Глобальный обмен
-  снапшотами (`REP_GOSSIP` 0x60), оценка качества и гейт ролей —
-  v2f. Continue/Cline/Aider — ещё нет.
+  `null` — качество удалённых моделей не измерено. v2f: `--rep-gossip`
+  (off by default, требует `--swarm`) — обмен подписанными снапшотами
+  по каналу 13 (`REP_GOSSIP` 0x60). Чужой снапшот принимается только
+  от того же ключа, что подписал кадр, только строго новее и с
+  потолками вклада (4 успеха/ошибки на репортёра, суммарно ±24);
+  локальные наблюдения всегда выше, gossip лишь предлагает кандидата.
+  Живьём: A без локальной истории выбрал S по снапшоту B
+  (`selected_by="gossip"`), узел без `--rep-gossip` ничего не принял.
+  Измеренное качество и гейт ролей — дальше. Continue/Cline/Aider —
+  ещё нет.
 
 ### 31–60 дней: «Первый живой вклад»
 
