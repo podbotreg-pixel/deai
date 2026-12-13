@@ -44,6 +44,15 @@ cargo run --release -p dinet-llama --bin llm-quality -- \
 используется, модель и ответы остаются на машине. Код возврата: 0 — зонд
 отработал (даже если задачи провалены), 1 — runtime-ошибка, 2 — аргументы.
 
+Тот же зонд встроен в OpenAI-совместимый API (v2g):
+`dinet-openai --model PATH --quality-probe` показывает сводку в
+`/health` и `/v1/models` без второй копии весов, `--quality-gate N`
+включает роль `--swarm-serve` только при `pass >= N`, а
+`--quality-out PATH` пишет полный JSON. API не превращает smoke в
+бенчмарк: поля `source`/`schema`/`not_benchmark:true` и
+`model_sha256` остаются в ответе. Подробности —
+[`docs/OPENAI-API.md`](OPENAI-API.md).
+
 ## 3. Девять задач
 
 | id | вид | что проверяется |
@@ -211,14 +220,15 @@ SHA-256 моделей (полностью — в JSON):
   сравнивать прогоны честно.
 - JSON-схема: `dinet-llm-quality/v0`; поля `options`, `prompt_mode`,
   `tasks[]`, `by_kind`, `rule_pass`, `limits`.
-- Unit-тесты правил (без модели): `cargo test -p dinet-llama --bin
-  llm-quality` — 12 тестов (grounded/unknown/instruction, нормализация,
-  границы сегмента, аргументы, JSON-поля).
-- Unit-тесты lib (без модели): `cargo test -p dinet-llama --lib` — 21
-  тест (stop-хелперы и стоп-строки запроса, user-сообщение
-  chat-template, откат сообщений без шаблона, незавершённый UTF-8 и
-  потоковый flush, FIM-маркеры gated на GGUF, probe-формы,
-  zero-adapter).
+- Unit-тесты правил (без модели): `cargo test -p dinet-llama --lib` —
+  32 теста, из них 10 в `dinet_llama::quality` (девять задач, границы
+  `pass/clean`, нормализация, JSON-сводка и `not_benchmark`); остальные —
+  stop-хелперы, chat-template, незавершённый UTF-8, FIM-маркеры и
+  zero-adapter.
+- Unit-тесты CLI (без модели): `cargo test -p dinet-llama --bin
+  llm-quality` — 3 теста (дефолты, разбор флагов, ошибки аргументов).
+  `measure_file` и `measure_loaded` используют один и тот же код, поэтому
+  API и CLI не расходятся по задачам и правилам.
 
 Карточка toy-модели [`MODEL_CARD.md`](../MODEL_CARD.md) описывает другой
 полигон; эти числа к ней не относятся. Скорость — в

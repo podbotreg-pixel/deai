@@ -2,7 +2,8 @@
 //!
 //! По умолчанию — toy-режим без модели; для AI-кодинга:
 //! `dinet-openai --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf`.
-//! Слушает только loopback; сеть роя не используется.
+//! Слушает только loopback; в p2p-сборке сеть роя включена по умолчанию
+//! (`--no-swarm`/`--no-swarm-serve` выключают).
 
 use dinet_chat::ToyChatModel;
 use dinet_llama::{LlamaChatModel, LlamaOptions};
@@ -36,6 +37,9 @@ struct Args {
     swarm_select: String,
     swarm_tries: usize,
     swarm_seed: PathBuf,
+    quality_probe: bool,
+    quality_gate: Option<usize>,
+    quality_out: Option<PathBuf>,
     help: bool,
 }
 
@@ -64,8 +68,8 @@ impl Default for Args {
             max_tokens: DEFAULT_MAX_TOKENS,
             temp: DEFAULT_TEMP,
             token: None,
-            swarm: false,
-            swarm_serve: false,
+            swarm: cfg!(feature = "p2p"),
+            swarm_serve: cfg!(feature = "p2p"),
             rep_gossip: false,
             swarm_listen: DEFAULT_SWARM_LISTEN.to_string(),
             swarm_peers: Vec::new(),
@@ -73,13 +77,16 @@ impl Default for Args {
             swarm_select: "broadcast".to_string(),
             swarm_tries: 2,
             swarm_seed: default_swarm_seed(),
+            quality_probe: false,
+            quality_gate: None,
+            quality_out: None,
             help: false,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v2f (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v2g (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -94,14 +101,21 @@ fn usage() -> &'static str {
        --temp F            дефолтная температура, 0..2 (0.2)\n\
        --token TOKEN       локальный bearer-токен (или DINET_OPENAI_TOKEN)\n\
      \n\
-     Рой (нужна сборка с --features p2p; оба согласия по умолчанию выключены):\n\
-       --swarm             спрашивать рой до локальной модели (fallback локальный)\n\
-       --swarm-serve       обслуживать чужие InferAsk своей моделью (compute-вклад)\n\
+     Рой (сборка p2p: сеть ВКЛ по умолчанию; ниже — явные переключатели):\n\
+       --swarm             спрашивать рой до локальной модели (по умолчанию ВКЛ)\n\
+       --no-swarm          не спрашивать рой; только локальная модель\n\
+       --swarm-serve       обслуживать чужие InferAsk своей моделью (по умолчанию ВКЛ)\n\
+       --no-swarm-serve    не принимать чужие запросы; локальный чат работает\n\
        --swarm-select MODE broadcast (первый ответивший) | reputation (по локальной\n\
                            подписанной репутации; известных нет — одна разведка)\n\
        --swarm-tries N     сколько известных узлов перебрать в reputation, 1..4 (2)\n\
        --rep-gossip        обмениваться подписанными снапшотами наблюдений\n\
                            (канал 13, нужен --swarm; по умолчанию выкл)\n\
+       --quality-probe     прогнать 9 rule-based задач на локальной модели\n\
+                           при старте и показать измеренное качество в API\n\
+       --quality-gate N    роль --swarm-serve только при pass >= N (1..9);\n\
+                           требует --model и --swarm-serve\n\
+       --quality-out PATH  записать полный JSON зонда в файл\n\
        --swarm-listen ADDR мост: ip:порт или multiaddr (/ip4/127.0.0.1/tcp/0)\n\
        --swarm-peer ADDR   явный сосед, можно повторять (mDNS тоже работает)\n\
        --swarm-timeout-ms N ожидание ответа роя, 100..600000 (15000)\n\
@@ -196,8 +210,26 @@ fn parse_args() -> Result<Args, String> {
                 args.token = Some(token);
             }
             "--swarm" => args.swarm = true,
+            "--no-swarm" => args.swarm = false,
             "--swarm-serve" => args.swarm_serve = true,
+            "--no-swarm-serve" => args.swarm_serve = false,
             "--rep-gossip" => args.rep_gossip = true,
+            "--no-rep-gossip" => args.rep_gossip = false,
+            "--quality-probe" => args.quality_probe = true,
+            "--quality-gate" => {
+                let v = it.next().ok_or("--quality-gate: нет значения")?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("--quality-gate: не число: {v}"))?;
+                args.quality_gate = Some(n);
+            }
+            "--quality-out" => {
+                let p = it.next().ok_or("--quality-out: нет значения")?;
+                if p.is_empty() {
+                    return Err("--quality-out: пустой путь".to_string());
+                }
+                args.quality_out = Some(PathBuf::from(p));
+            }
             "--swarm-listen" => {
                 args.swarm_listen = it.next().ok_or("--swarm-listen: нет значения")?;
             }
@@ -268,6 +300,25 @@ fn parse_args() -> Result<Args, String> {
     if args.rep_gossip && !args.swarm {
         return Err("--rep-gossip: требует явного --swarm".to_string());
     }
+    let probe_wanted =
+        args.quality_probe || args.quality_gate.is_some() || args.quality_out.is_some();
+    if probe_wanted && args.model.is_none() {
+        return Err(
+            "--quality-probe/--quality-gate/--quality-out: нужен --model PATH.gguf"
+                .to_string(),
+        );
+    }
+    if let Some(required) = args.quality_gate {
+        if !(1..=dinet_llama::quality::TASK_COUNT).contains(&required) {
+            return Err(format!(
+                "--quality-gate: допустимо 1..={}",
+                dinet_llama::quality::TASK_COUNT
+            ));
+        }
+        if !args.swarm_serve {
+            return Err("--quality-gate: требует --swarm-serve".to_string());
+        }
+    }
     Ok(args)
 }
 
@@ -284,6 +335,9 @@ fn run(args: Args) -> Result<(), String> {
         (None, None) => "toy-v0".to_string(),
     };
 
+    let mut quality: Option<dinet_llama::quality::QualitySummary> = None;
+    let mut quality_gate: Option<dinet_openai::QualityGate> = None;
+
     let backend = if let Some(path) = &args.model {
         let meta = std::fs::metadata(path)
             .map_err(|e| format!("GGUF {}: {e}", path.display()))?;
@@ -298,15 +352,66 @@ fn run(args: Args) -> Result<(), String> {
             threads: args.threads,
         };
         let started = Instant::now();
-        let model = LlamaChatModel::load(path, opts)
+        let mut model = LlamaChatModel::load(path, opts)
             .map_err(|e| format!("GGUF {}: {e}", path.display()))?;
+        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "[openai] модель: {} · {:.1} МиБ · загрузка {:.0} мс · промпт {}",
             path.display(),
             meta.len() as f64 / (1024.0 * 1024.0),
-            started.elapsed().as_secs_f64() * 1000.0,
+            load_ms,
             model.prompt_mode()
         );
+
+        let probe_wanted =
+            args.quality_probe || args.quality_gate.is_some() || args.quality_out.is_some();
+        if probe_wanted {
+            let probe_options = dinet_llama::quality::QualityOptions {
+                threads: args.threads,
+                max_tokens: dinet_llama::quality::DEFAULT_MAX_TOKENS,
+                ctx: args.ctx,
+            };
+            let report = dinet_llama::quality::measure_loaded(
+                &mut model,
+                dinet_llama::quality::ReportMeta {
+                    model: model_name.clone(),
+                    model_bytes: meta.len(),
+                    sha256: dinet_llama::quality::file_sha256(path)?,
+                    host_cpu: dinet_llama::quality::host_cpu(),
+                    host_arch: std::env::consts::ARCH.to_string(),
+                    threads: probe_options.threads,
+                    max_tokens: probe_options.max_tokens,
+                    ctx: probe_options.ctx,
+                    load_ms,
+                },
+            )?;
+            let (passed, clean, total) = report.rule_pass();
+            eprintln!(
+                "[openai] quality-probe: rule-pass {passed}/{total} (чисто {clean}/{total}); \
+                 это 9 rule-based задач, не бенчмарк"
+            );
+            if let Some(out) = &args.quality_out {
+                std::fs::write(out, report.to_json())
+                    .map_err(|e| format!("--quality-out {}: {e}", out.display()))?;
+                eprintln!("[openai] quality-probe: полный JSON → {}", out.display());
+            }
+            if let Some(required) = args.quality_gate {
+                let gate = dinet_openai::QualityGate { required, passed, total };
+                if gate.ok() {
+                    eprintln!(
+                        "[openai] quality-gate: {passed}/{total} >= {required} — роль \
+                         сервера разрешена"
+                    );
+                } else {
+                    eprintln!(
+                        "[openai] quality-gate: {passed}/{total} < {required} — роль \
+                         сервера выключена; локальный чат и запросы к рою работают"
+                    );
+                }
+                quality_gate = Some(gate);
+            }
+            quality = Some(report.summary());
+        }
         Backend::Llama(Box::new(model))
     } else {
         eprintln!(
@@ -315,14 +420,19 @@ fn run(args: Args) -> Result<(), String> {
         Backend::Toy(ToyChatModel::default())
     };
 
+    // Роль сервера включается только если гейт (если он задан) пройден.
+    let serve_role = args.swarm_serve && quality_gate.as_ref().is_none_or(|g| g.ok());
+
     let cfg = Config {
         model_name: model_name.clone(),
         token: args.token.clone(),
         max_tokens_cap: args.ctx.saturating_sub(4) as usize,
+        quality,
+        quality_gate,
     };
 
     #[cfg(not(feature = "p2p"))]
-    if args.swarm || args.swarm_serve {
+    if args.swarm || serve_role {
         return Err(
             "рой не собран: пересоберите с --features p2p \
              (cargo build -p dinet-openai --features p2p)"
@@ -331,7 +441,7 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     #[cfg(feature = "p2p")]
-    let shared = if args.swarm || args.swarm_serve {
+    let shared = if args.swarm || serve_role {
         use dinet_openai::swarm::{SwarmHandle, SwarmOptions};
         use std::sync::{Arc, Mutex};
         let backend = Arc::new(Mutex::new(backend));
@@ -340,7 +450,7 @@ fn run(args: Args) -> Result<(), String> {
             listen: args.swarm_listen.clone(),
             peers: args.swarm_peers.clone(),
             ask: args.swarm,
-            serve: args.swarm_serve,
+            serve: serve_role,
             rep_gossip: args.rep_gossip,
             select: dinet_openai::swarm::SelectMode::parse(&args.swarm_select)?,
             tries: args.swarm_tries,
@@ -361,7 +471,7 @@ fn run(args: Args) -> Result<(), String> {
             "[openai] swarm: запросы в рой {}; приём чужих запросов {}; выбор {}; \
              обмен наблюдениями {}",
             if args.swarm { "ВКЛ" } else { "выкл" },
-            if args.swarm_serve { "ВКЛ" } else { "выкл" },
+            if serve_role { "ВКЛ" } else { "выкл" },
             match args.swarm_select.as_str() {
                 "reputation" => format!("репутация (до {} узлов)", args.swarm_tries),
                 _ => "broadcast (первый ответивший)".to_string(),
@@ -377,11 +487,11 @@ fn run(args: Args) -> Result<(), String> {
 
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v2f: http://{addr}/v1");
+    eprintln!("[openai] DI-NET OpenAI API v2g: http://{addr}/v1");
     eprintln!(
         "[openai] модель: {model_name}; сеть: {}; приём роя: {}; loopback-only",
         if args.swarm { "swarm" } else { "off" },
-        if args.swarm_serve { "on" } else { "off" }
+        if serve_role { "on" } else { "off" }
     );
     if args.token.is_some() {
         eprintln!("[openai] bearer-токен включён (значение не печатается)");

@@ -37,6 +37,8 @@
 //! в модели нет или он не применился — откат на детерминированный
 //! `Память:\n- факт\n\nВопрос: ...\nОтвет:`.
 
+pub mod quality;
+
 pub use dinet_chat::ChatModel;
 pub use llama_cpp_2::model::LlamaLoraAdapter;
 pub use llama_cpp_2::model::LlamaModel;

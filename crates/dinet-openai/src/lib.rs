@@ -1,4 +1,4 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2f).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2g).
 //!
 //! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
 //! SSE-стриминг, `tools`/`tool_calls`), `POST /v1/completions` (сырой
@@ -18,8 +18,11 @@
 //! узла роя по локальной подписанной репутации; `quality` в `/v1/models`
 //! честно `null`, пока качество удалённых моделей не измерено. v2f:
 //! опциональный обмен подписанными снапшотами наблюдений (`--rep-gossip`)
-//! с потолками вклада; измеренное качество — дальше. Embeddings —
-//! дальше. Неподдержанное отклоняется явно, а не игнорируется.
+//! с потолками вклада. v2g: сеть (запросы к рою и приём) включена по
+//! умолчанию в p2p-сборке (`--no-swarm`/`--no-swarm-serve` выключают),
+//! `--quality-probe` измеряет 9 rule-based задач локально, `--quality-gate`
+//! не даёт включить роль сервера ниже порога. Embeddings — дальше.
+//! Неподдержанное отклоняется явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
 use dinet_llama::{GenOptions, GenStats, LlamaChatModel};
@@ -329,6 +332,28 @@ pub struct Config {
     pub token: Option<String>,
     /// Верхняя граница `max_tokens` (обычно ctx_len - запас).
     pub max_tokens_cap: usize,
+    /// Измеренное качество локальной модели (`--quality-probe` или
+    /// `--quality-gate`). `None` — зонд не запускали, честно
+    /// `quality:null`.
+    pub quality: Option<dinet_llama::quality::QualitySummary>,
+    /// Гейт роли сервера (`--quality-gate N`): роль `--swarm-serve`
+    /// включается только при `pass >= required`. `None` — гейта нет.
+    pub quality_gate: Option<QualityGate>,
+}
+
+/// Результат локального гейта роли. Не сертификат: 9 rule-based задач,
+/// привязанных к SHA-256 модели.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityGate {
+    pub required: usize,
+    pub passed: usize,
+    pub total: usize,
+}
+
+impl QualityGate {
+    pub fn ok(&self) -> bool {
+        self.passed >= self.required
+    }
 }
 
 /// Общее состояние: модель под мьютексом, конфиг, счётчик id.
@@ -508,6 +533,36 @@ impl Shared {
         0
     }
 
+    /// Измеренное качество (или `null`) — компактный JSON-объект.
+    fn quality_json(&self) -> String {
+        self.cfg
+            .quality
+            .as_ref()
+            .map(dinet_llama::quality::QualitySummary::to_json)
+            .unwrap_or_else(|| "null".to_string())
+    }
+
+    fn quality_source_label(&self) -> &'static str {
+        if self.cfg.quality.is_some() {
+            dinet_llama::quality::SOURCE
+        } else {
+            "not-measured"
+        }
+    }
+
+    fn quality_gate_json(&self) -> String {
+        match &self.cfg.quality_gate {
+            Some(g) => format!(
+                "{{\"required\":{},\"pass\":{},\"total\":{},\"ok\":{}}}",
+                g.required,
+                g.passed,
+                g.total,
+                g.ok()
+            ),
+            None => "null".to_string(),
+        }
+    }
+
     fn authorized(&self, req: &Request) -> bool {
         let Some(expected) = self.cfg.token.as_deref() else {
             return true;
@@ -550,10 +605,11 @@ impl Shared {
     pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
             return Reply::Json(Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2f\",\
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2g\",\
                  \"model\":{},\"network\":{},\"swarm_serve\":{},\
                  \"selection\":{},\"known_servers\":{},\"rep_gossip\":{},\
-                 \"gossip_reporters\":{},\"gossip_peers\":{}}}",
+                 \"gossip_reporters\":{},\"gossip_peers\":{},\
+                 \"quality\":{},\"quality_source\":{},\"quality_gate\":{}}}",
                 json_str(&self.cfg.model_name),
                 json_str(self.network_label()),
                 self.serve_label(),
@@ -561,7 +617,10 @@ impl Shared {
                 self.known_servers(),
                 self.rep_gossip_label(),
                 self.gossip_reporters(),
-                self.gossip_peers()
+                self.gossip_peers(),
+                self.quality_json(),
+                json_str(self.quality_source_label()),
+                self.quality_gate_json()
             )));
         }
         if !self.authorized(req) {
@@ -612,7 +671,8 @@ impl Shared {
              \"dinet\":{{\"backend\":{},\"prompt_mode\":{},\"network\":{},\
              \"swarm_serve\":{},\"selection\":{},\"known_servers\":{},\
              \"rep_gossip\":{},\"gossip_reporters\":{},\"gossip_peers\":{},\
-             \"cost\":0,\"quality\":null,\"quality_source\":\"not-measured\"}}}}",
+             \"cost\":0,\"quality\":{},\"quality_source\":{},\
+             \"quality_gate\":{}}}}}",
             json_str(&self.cfg.model_name),
             self.created,
             json_str(backend),
@@ -623,7 +683,10 @@ impl Shared {
             self.known_servers(),
             self.rep_gossip_label(),
             self.gossip_reporters(),
-            self.gossip_peers()
+            self.gossip_peers(),
+            self.quality_json(),
+            json_str(self.quality_source_label()),
+            self.quality_gate_json()
         )
     }
 
@@ -3276,6 +3339,8 @@ mod tests {
                 model_name: "toy-v0".to_string(),
                 token: None,
                 max_tokens_cap: 64,
+                quality: None,
+                quality_gate: None,
             },
         )
     }
@@ -3759,6 +3824,51 @@ mod tests {
     }
 
     #[test]
+    fn measured_quality_and_gate_are_visible() {
+        let shared = Shared::new(
+            Backend::Toy(ToyChatModel::default()),
+            Config {
+                model_name: "toy-v0".to_string(),
+                token: None,
+                max_tokens_cap: 64,
+                quality: Some(dinet_llama::quality::QualitySummary {
+                    passed: 7,
+                    clean: 7,
+                    total: dinet_llama::quality::TASK_COUNT,
+                    model: "toy-v0".to_string(),
+                    sha256: "ab".repeat(32),
+                    measured_at: 1,
+                }),
+                quality_gate: Some(QualityGate { required: 9, passed: 7, total: 9 }),
+            },
+        );
+        let list = json_reply(shared.handle(&req("GET", "/v1/models", "")));
+        assert_eq!(list.status, 200);
+        assert!(list.body.contains("\"pass\":7"), "{}", list.body);
+        assert!(list.body.contains("\"total\":9"), "{}", list.body);
+        assert!(
+            list.body.contains("\"source\":\"rule-based-smoke-9\""),
+            "{}",
+            list.body
+        );
+        assert!(list.body.contains("\"not_benchmark\":true"), "{}", list.body);
+        assert!(
+            list.body.contains("\"quality_source\":\"rule-based-smoke-9\""),
+            "{}",
+            list.body
+        );
+        assert!(
+            list.body.contains("\"quality_gate\":{\"required\":9,\"pass\":7,\"total\":9,\"ok\":false}"),
+            "{}",
+            list.body
+        );
+
+        let health = json_reply(shared.handle(&req("GET", "/health", "")));
+        assert!(health.body.contains("\"pass\":7"), "{}", health.body);
+        assert!(health.body.contains("\"ok\":false"), "{}", health.body);
+    }
+
+    #[test]
     fn models_endpoint_is_honest_and_auth_works() {
         let shared = toy();
         let list = json_reply(shared.handle(&req("GET", "/v1/models", "")));
@@ -3785,6 +3895,8 @@ mod tests {
                 model_name: "toy-v0".to_string(),
                 token: Some("secret".to_string()),
                 max_tokens_cap: 64,
+                quality: None,
+                quality_gate: None,
             },
         );
         assert_eq!(json_reply(locked.handle(&req("GET", "/v1/models", ""))).status, 401);
@@ -4025,7 +4137,7 @@ mod tests {
         let shared = toy();
         let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        assert!(health.body.contains("\"api\":\"v2f\""), "{}", health.body);
+        assert!(health.body.contains("\"api\":\"v2g\""), "{}", health.body);
         assert!(health.body.contains("\"network\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"selection\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"known_servers\":0"), "{}", health.body);
