@@ -1,6 +1,6 @@
 # DI-NET
 
-> **Бесплатная для всех · Децентрализованная · Нельзя отключить.**
+> **Бесплатная для всех · Децентрализованная · Нельзя отключить централизованно.**
 > Федеративная нейросеть: чат + агент + дообучение на клиентских машинах.
 
 ## Суть
@@ -32,10 +32,24 @@
 ```
 
 Память — `~/.local/share/dinet` (права 700), сервер слушает только
-127.0.0.1, сеть роя выключена по умолчанию. В браузере нажмите
-«Попробовать демо»: 3 sample-документа → ответ из памяти; TTFUA
-считается локально и никуда не уходит. Флаги: `--port N`, `--dir PATH`,
-`--no-open`, `--release`, `--model PATH.gguf` (свободные ответы llama.cpp).
+127.0.0.1. Сеть роя включена по умолчанию: узел ищет соседей в LAN
+(mDNS), обменивается инфосферой и участвует в сетевых эрах; `--offline`
+оставляет всё на устройстве. В браузере нажмите «Попробовать демо»:
+3 sample-документа → ответ из памяти; TTFUA считается локально и никуда
+не уходит. Флаги: `--port N`, `--dir PATH`, `--no-open`, `--release`,
+`--offline`, `--model PATH.gguf` (свободные ответы llama.cpp).
+
+Готовый Debian-пакет (`webchat` + OpenAI API + systemd user units):
+
+```bash
+./packaging/debian/build.sh          # dist/dinet_0.1.0_amd64.deb
+sudo apt install ./dist/dinet_0.1.0_amd64.deb
+dinet chat                           # сеть ВКЛ; --offline — только локально
+dinet api --model PATH.gguf          # loopback API для IDE
+```
+
+Пакет не включает сервисы автоматически; по желанию:
+`systemctl --user enable --now dinet-webchat`.
 
 Лендинг с тем же оффером — `site/index.html`; локальный просмотр:
 `python3 -m http.server 8081 --directory site` → http://localhost:8081.
@@ -64,7 +78,7 @@ smoke: Qwen2.5-3B — 9/9, 1.5B — 8/9, SmolLM2-135M — 2/9.
 AI-кодинг через OpenAI-совместимый API (локально, loopback, без аккаунта):
 `cargo run --release -p dinet-openai -- --model PATH.gguf`, затем base URL
 `http://127.0.0.1:8787/v1` и model id из `GET /v1/models`.
-v2f: `/v1/models`, `/v1/chat/completions` (stream → SSE,
+v2g: `/v1/models`, `/v1/chat/completions` (stream → SSE,
 `stream_options.include_usage`, `tools`/`tool_calls` через промпт-протокол,
 `tool_choice` auto/none/required/именованный,
 `response_format=json_object` через настоящую GBNF-грамматику, `n` 1..8),
@@ -73,17 +87,17 @@ v2f: `/v1/models`, `/v1/chat/completions` (stream → SSE,
 `n>1` считаются последовательно и локально (рой не спрашивается),
 usage суммируется честно. Проверено официальным Python SDK OpenAI на
 Qwen2.5-1.5B, включая tool-result loop; JSON, strict tool_choice и
-`n>1` — живыми прогонами. С фичей `p2p` сервер умеет спрашивать рой
-(`--swarm`) и отдавать свой compute (`--swarm-serve`) — раздельные
-согласия, оба выключены по умолчанию; `--swarm-select reputation`
-выбирает известный узел по локальной подписанной репутации, иначе
-первый ответивший; `--rep-gossip` (тоже off by default) обменивается
-подписанными снапшотами наблюдений, но чужие отчёты только предлагают
-кандидата с потолком вклада — локальная проверка всегда выше. При
-молчании роя — локальный fallback с явным провенансом; `quality` в
-`/v1/models` честно `null` (удалённое качество не измерено), `cost` — 0.
-Измеренное качество и гейт ролей — дальше; IDE-клиенты — следующий шаг.
-Детали, curl-примеры и ограничения —
+`n>1` — живыми прогонами. С фичей `p2p` сеть включена по умолчанию:
+сервер спрашивает рой (`--swarm`) и отдаёт свой compute (`--swarm-serve`);
+`--no-swarm`/`--no-swarm-serve` выключают это независимо. При отсутствии
+соседей — локальный fallback. `--swarm-select reputation` выбирает
+известный узел по локальной подписанной репутации; `--rep-gossip`
+(отдельный opt-in) обменивается подписанными снапшотами наблюдений, но
+чужие отчёты только предлагают кандидата с потолком вклада — локальная
+проверка всегда выше. `--quality-probe` измеряет 9 rule-based задач на
+локальной модели и показывает честный `quality` в `/v1/models`;
+`--quality-gate N` не включает роль сервера ниже порога. Это smoke, а
+не бенчмарк; `cost` — 0. Детали, curl-примеры и ограничения —
 [`docs/OPENAI-API.md`](docs/OPENAI-API.md).
 
 ## Структура репозитория
@@ -116,12 +130,13 @@ crates/
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,
                       экспорт в adapter-GGUF
   dinet-llama/        llama.cpp (GGUF Q4): `LlamaChatModel` — тот же трейт `ChatModel`
-  dinet-openai/       M5 v2f: OpenAI-совместимый API на loopback (`/v1/models`,
+  dinet-openai/       M5 v2g: OpenAI-совместимый API на loopback (`/v1/models`,
                       `/v1/chat/completions` со SSE и tools/tool_calls,
                       `/v1/completions` с FIM); std-only HTTP/JSON, без аккаунтов;
-                      с фичей p2p — `--swarm`/`--swarm-serve` (раздельные согласия),
-                      выбор узла по локальной репутации, опциональный обмен
-                      подписанными наблюдениями и fallback на локальную модель
+                      с фичей p2p сеть ВКЛ по умолчанию (`--no-swarm`/
+                      `--no-swarm-serve` — opt-out), выбор узла по локальной
+                      репутации, обмен подписанными наблюдениями (opt-in),
+                      quality-probe/gate и fallback на локальную модель
   dinet-agent/        M2-АГЕНТ (std-only): MCP-сервер (stdio NDJSON, спека 2025-06-18)
                       поверх FS-песочницы (jail) и CLI-allowlist; capability-токены
                       READ/WRITE/DESTRUCTIVE/NETWORK; undo-журнал; анти-фишинг
@@ -200,18 +215,20 @@ cargo run -p dinet-llama --bin llamachat -- /tmp/opencode/gemma270m.gguf "При
                              # LlamaChatModel реализует ТОТ ЖЕ трейт ChatModel, что и
                              # микроязыковая сеть роя (webchat/Qt-клиент подложит её флагом)
 cargo run --release -p dinet-openai -- --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-                             # M5 v2f: OpenAI-совместимый API только на 127.0.0.1:8787;
+                             # M5 v2g: OpenAI-совместимый API только на 127.0.0.1:8787;
                              # /v1/models, чат SSE, tools/tool_calls, строгий tool_choice,
                              # JSON-грамматика, n=1..8 и /v1/completions (stream, FIM);
                              # без аккаунтов; base URL для IDE-клиентов —
                              # http://127.0.0.1:8787/v1
-cargo run --release -p dinet-openai --features p2p -- --swarm --swarm-peer 127.0.0.1:9888
-                             # то же + запросы в рой (fallback локальный); --swarm-serve
-                             # отдельно включает приём чужих запросов;
-                             # --swarm-select reputation — выбор по подписанному
-                             # локальному снапшоту наблюдений (рядом с --swarm-seed);
-                             # --rep-gossip — обмен такими снапшотами (off by default,
-                             # чужие отчёты только предлагают кандидата с потолком)
+cargo run --release -p dinet-openai --features p2p -- --swarm-peer 127.0.0.1:9888
+                             # p2p-сборка: сеть ВКЛ — запросы в рой (fallback локальный)
+                             # и приём чужих запросов; --no-swarm/--no-swarm-serve
+                             # выключают; --swarm-select reputation — выбор по
+                             # подписанному локальному снапшоту наблюдений
+                             # (рядом с --swarm-seed); --rep-gossip — обмен такими
+                             # снапшотами (opt-in, чужие отчёты только предлагают
+                             # кандидата с потолком); --quality-probe/--quality-gate —
+                             # измеренное качество и гейт роли сервера
 cargo run -p dinet-memory --bin memdemo -- ./dinet-mem
                              # REPL памяти: /remember | /ask | /forget | /stats
 # M3-ТЕЛЕФОН: то же ядро на Android (Compose UI, без аккаунтов — сборка целиком локальная):
