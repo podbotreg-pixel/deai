@@ -1,0 +1,14 @@
+[Unit]
+Description=DI-NET OpenAI-совместимый API (loopback, рой включён)
+Documentation=file:///usr/share/doc/dinet/OPENAI-API.md
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/dinet/openai.env
+ExecStart=/usr/bin/dinet api --listen 127.0.0.1:8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

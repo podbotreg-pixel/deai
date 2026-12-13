@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# dinet — единая точка входа Debian-пакета DI-NET.
+#
+#   dinet chat [--offline] [--model PATH.gguf] [--port N]
+#   dinet api  [--model PATH.gguf] [--no-swarm] [--listen 127.0.0.1:8787]
+#   dinet doctor
+#
+# Сеть включена по умолчанию (p2p-сборка). Raw-документы, чат и память
+# остаются на устройстве; наружу идут только кадры роя/дельты обучения.
+set -euo pipefail
+
+DI_NET_VERSION="@VERSION@"
+DATA="${DINET_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/dinet}"
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/dinet"
+PEERS="${DINET_PEERS:-$CONF/peers}"
+MODEL="${DINET_MODEL:-}"
+
+usage() {
+    cat <<'EOF'
+DI-NET — децентрализованный локальный AI-клиент.
+
+  dinet chat [опции]     webchat на http://localhost:8080 (сеть ВКЛ)
+  dinet api  [опции]     OpenAI-совместимый API на 127.0.0.1:8787
+  dinet doctor           проверить установку, каталоги и соседей
+  dinet version          версии бинарников
+
+Опции chat:
+  --offline              не поднимать сеть (только локально)
+  --model PATH.gguf      локальная GGUF-модель для свободных ответов
+  --port N               порт webchat (8080)
+  --dial ADDR            явный сосед, можно повторять
+
+Опции api:
+  --model PATH.gguf      GGUF-модель
+  --no-swarm             не спрашивать рой (локальная модель)
+  --no-swarm-serve       не принимать чужие запросы
+  --listen ADDR          адрес API (127.0.0.1:8787)
+
+Соседи: файл ~/.config/dinet/peers, по одному адресу в строке
+(ip:порт или multiaddr). В локальной сети узлы находит mDNS.
+Переменные: DINET_DATA, DINET_MODEL, DINET_PEERS,
+DINET_WEBCHAT_ARGS, DINET_OPENAI_ARGS.
+EOF
+}
+
+peers_args() {
+    local flag="$1"
+    [ -f "$PEERS" ] || return 0
+    while IFS= read -r line; do
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        printf '%s\0%s\0' "$flag" "$line"
+    done <"$PEERS"
+}
+
+cmd="${1:-chat}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+    chat)
+        mkdir -p "$DATA"
+        chmod 700 "$DATA" 2>/dev/null || true
+        args=()
+        if [ -n "$MODEL" ]; then
+            args+=(--model "$MODEL")
+        fi
+        if [ -n "${DINET_WEBCHAT_ARGS:-}" ]; then
+            # shellcheck disable=SC2206 — намеренное разбиение строки опций
+            args+=(${DINET_WEBCHAT_ARGS})
+        fi
+        while IFS= read -r -d '' item; do
+            args+=("$item")
+        done < <(peers_args --dial)
+        exec dinet-webchat "$DATA/mem" --port "${DINET_PORT:-8080}" "${args[@]}" "$@"
+        ;;
+    api)
+        mkdir -p "$DATA"
+        chmod 700 "$DATA" 2>/dev/null || true
+        args=()
+        if [ -n "$MODEL" ]; then
+            args+=(--model "$MODEL")
+        fi
+        if [ -n "${DINET_OPENAI_ARGS:-}" ]; then
+            # shellcheck disable=SC2206
+            args+=(${DINET_OPENAI_ARGS})
+        fi
+        while IFS= read -r -d '' item; do
+            args+=("$item")
+        done < <(peers_args --swarm-peer)
+        exec dinet-openai "${args[@]}" "$@"
+        ;;
+    doctor)
+        echo "DI-NET doctor"
+        echo "  webchat: $(command -v dinet-webchat || echo 'НЕТ')"
+        echo "  api:     $(command -v dinet-openai || echo 'НЕТ')"
+        echo "  данные:  $DATA"
+        echo "  модель:  ${MODEL:-не задана (toy-режим)}"
+        if [ -f "$PEERS" ]; then
+            n=$(grep -cvE '^[[:space:]]*(#|$)' "$PEERS" || true)
+            echo "  соседи:  $PEERS ($n)"
+        else
+            echo "  соседи:  $PEERS (нет файла; mDNS ищет в LAN)"
+        fi
+        echo "  запущено: $(pgrep -c -x dinet-webchat 2>/dev/null || true) webchat, \
+$(pgrep -c -x dinet-openai 2>/dev/null || true) api"
+        ;;
+    version|--version|-V)
+        echo "dinet $DI_NET_VERSION (webchat + dinet-openai)"
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        echo "неизвестная команда: $cmd" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

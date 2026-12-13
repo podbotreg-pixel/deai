@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DI-NET Chat
+Comment=Локальный второй мозг: чат, память и сеть DI-NET
+Exec=dinet chat
+Terminal=true
+Categories=Network;Chat;Utility;
+Keywords=dinet;ai;chat;local;llm;
