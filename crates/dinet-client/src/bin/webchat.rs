@@ -83,7 +83,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -330,6 +330,9 @@ struct ChatState {
     /// --net: эры роя идут СЕТЕВОГО моста (мой узел = один процессор эр);
     /// inline-эры (teach/фон) отключены — материал копится для сетевой эры.
     net_on: bool,
+    /// Сетевой состав собран (≥2 узла): только тогда inline-эры уступают
+    /// место сетевым. Пока соседей нет, локальное обучение продолжается.
+    net_ready: AtomicBool,
     /// TTFUA (time to first useful answer) последнего демо, мс; 0 = ещё не
     /// измерялся. Считает браузер локально и присылает сюда для показа в
     /// «что на устройстве»; никуда не уходит и не персистится.
@@ -430,9 +433,10 @@ fn bg_trainer(st: Arc<ChatState>) {
         };
 
         // 2) эра по таймеру (без пользователя); при --net материал ждёт
-        //    СЕТЕВОЙ эры (нить net-eras) — inline-эра выключена
+        //    СЕТЕВОЙ эры (нить net-eras), но только когда состав уже
+        //    собран. Пока соседей нет, учимся локально, а не стоим.
         let ticks = st.bg_ticks.fetch_add(1, Ordering::Relaxed) + 1;
-        if fresh > 0 && !st.net_on {
+        if fresh > 0 && (!st.net_on || !st.net_ready.load(Ordering::Relaxed)) {
             era_tick(&st.era);
         }
         if fresh > 0 {
@@ -763,7 +767,7 @@ fn train_thread(st: Arc<ChatState>, gguf: PathBuf, node_seed: [u8; 32]) {
             steps += 1;
             st.train_loss_x4
                 .store((loss_head * 10_000.0) as u64, Ordering::Relaxed);
-            if steps % 12 == 0 {
+            if steps.is_multiple_of(12) {
                 // составной адаптер: голова (если есть) + слой (если есть)
                 let mut pieces: Vec<AdapterPiece> = Vec::new();
                 if let Some(ph) = piece_head {
@@ -1165,37 +1169,46 @@ fn net_eras_thread(
 
     let key = Ed25519Signer::from_seed(&node_seed);
     let me = NodeId::from_pubkey(&key.pubkey());
-    // v1-ключ узла, книга состава через волну (узел ждёт соседей молча)
-    let mut node = Node::with_seed(node_seed, 7, false);
-    // Волна состава: до стыковки РОЯ (≥3 пиров — кворум сетевых эр) при
-    // тишине 1с; cap 2.5 мин — стартовавший первым узел НЕ умирает,
-    // пока dialed-соседи поднимутся. Каждый ход: анонс + накоп чужих.
-    let mut quiet = 0u32;
-    for _ in 0..1200 {
-        let mut book = std::mem::take(&mut node.book);
-        roster_announce(&mut node, &mut bridge);
-        std::thread::sleep(Duration::from_millis(100));
-        let fresh = roster_listen(&mut node, &mut book, &mut bridge);
-        node.book = book;
-        quiet = if fresh == 0 { quiet + 1 } else { 0 };
-        let roster_len = roster_now(me, &node.book).len();
-        if roster_len >= 3 && quiet >= 10 {
-            break; // состав стабилен и полон: все успели услышать друг друга
+    // v1-ключ узла, книга состава через волну (узел ждёт соседей молча).
+    // Если соседей нет — не выходим навсегда: ждём и повторяем волну,
+    // чтобы клиент, запущенный первым, подхватил сеть позже.
+    let (mut node, roster) = loop {
+        let mut node = Node::with_seed(node_seed, 7, false);
+        // Волна состава: до стыковки РОЯ (≥3 пиров — кворум сетевых эр) при
+        // тишине 1с; cap 2.5 мин — стартовавший первым узел НЕ умирает,
+        // пока dialed-соседи поднимутся. Каждый ход: анонс + накоп чужих.
+        let mut quiet = 0u32;
+        for _ in 0..1200 {
+            let mut book = std::mem::take(&mut node.book);
+            roster_announce(&mut node, &mut bridge);
+            std::thread::sleep(Duration::from_millis(100));
+            let fresh = roster_listen(&mut node, &mut book, &mut bridge);
+            node.book = book;
+            quiet = if fresh == 0 { quiet + 1 } else { 0 };
+            let roster_len = roster_now(me, &node.book).len();
+            if roster_len >= 3 && quiet >= 10 {
+                break; // состав стабилен и полон: все успели услышать друг друга
+            }
+            if quiet >= 1500 {
+                break;
+            }
         }
-        if quiet >= 1500 {
-            break;
+        let roster = {
+            let book = std::mem::take(&mut node.book);
+            let r = roster_now(me, &book);
+            node.book = book;
+            r
+        };
+        if roster.len() < 2 {
+            eprintln!(
+                "[net] узел {me}: соседей нет (состав {roster:?}) — жду 10 с и повторяю волну"
+            );
+            std::thread::sleep(Duration::from_secs(10));
+            continue;
         }
-    }
-    let roster = {
-        let book = std::mem::take(&mut node.book);
-        let r = roster_now(me, &book);
-        node.book = book;
-        r
+        break (node, roster);
     };
-    if roster.len() < 2 {
-        eprintln!("[net] узел {me}: соседей нет (состав {roster:?}) — эры ждут волны");
-        return;
-    }
+    st.net_ready.store(true, Ordering::Relaxed);
     if roster.len() < 3 {
         eprintln!("[net] узел {me}: состав {roster:?} неполон (<3) — недосытый кворум вероятен");
     }
@@ -1335,13 +1348,6 @@ fn hex8(b: &[u8]) -> String {
 // HTTP-обработчики
 // ---------------------------------------------------------------------------
 
-/// Диспетчер моделей хода (обе ветви отвечают СВОЕЙ сетью):
-/// - микроязык роя (слова «ай би ви…») → реплика роя (ToyChatModel::trained);
-///   llama-режим — ВСЕ остальные ходы уходят на llama.cpp.
-/// - без llama-фичи: только реплика роя (как раньше).
-///
-/// Куски ответа отдаются поточно (`on`) — HTTP-ответ пишется по мере генерации.
-#[cfg_attr(not(feature = "llama"), allow(unused_variables))]
 // ---------------------------------------------------------------------------
 // ПОДГРУЗКА ИНСТРУКЦИЙ РОЯ В ЧАТ (M2): правила сети видит каждая модель
 // ---------------------------------------------------------------------------
@@ -1453,6 +1459,13 @@ impl dinet_chat::ChatModel for RulesWrap<'_> {
     }
 }
 
+/// Диспетчер моделей хода (обе ветви отвечают СВОЕЙ сетью):
+/// - микроязык роя (слова «ай би ви…») → реплика роя (ToyChatModel::trained);
+///   llama-режим — ВСЕ остальные ходы уходят на llama.cpp.
+/// - без llama-фичи: только реплика роя (как раньше).
+///
+/// Куски ответа отдаются поточно (`on`) — HTTP-ответ пишется по мере генерации.
+#[cfg_attr(not(feature = "llama"), allow(unused_variables))]
 fn turn_model(
     st: &ChatState,
     g: &mut ChatSession,
@@ -1478,17 +1491,14 @@ fn turn_model(
     #[cfg(feature = "llama")]
     {
         let lex_mode = dinet_client::lex_to_tokens(user).is_some();
-        match (&st.llama, lex_mode) {
-            (Some(slot), false) => {
-                let mut m = slot.lock().expect("llama slot");
-                let mut w = RulesWrap {
-                    inner: &mut **m,
-                    rules,
-                    knowledge,
-                };
-                return g.turn_with(&mut w, user, now_ts(), on);
-            }
-            _ => {}
+        if let (Some(slot), false) = (&st.llama, lex_mode) {
+            let mut m = slot.lock().expect("llama slot");
+            let mut w = RulesWrap {
+                inner: &mut **m,
+                rules,
+                knowledge,
+            };
+            return g.turn_with(&mut w, user, now_ts(), on);
         }
     }
     let mut toy = ToyChatModel::trained(replica);
@@ -1650,9 +1660,11 @@ fn handle(
                     let pairs = e.valid.len();
                     drop(e);
                     drop(g);
-                    if (pairs as u32).is_multiple_of(st.every.max(1)) && !st.net_on {
-                        // при --net эры идут СЕТЕВОГО моста (нить net-eras);
-                        // материал копится в e.valid — inline-эра выключена
+                    if (pairs as u32).is_multiple_of(st.every.max(1))
+                        && (!st.net_on || !st.net_ready.load(Ordering::Relaxed))
+                    {
+                        // при --net и собранном составе эры идёт СЕТЕВОГО
+                        // моста (нить net-eras); пока соседей нет — локально.
                         era_tick(&st.era);
                     }
                     respond(out, "200 OK", "text/plain", &format!("пара #{idx} записана; обучающих: {pairs}"));
@@ -1819,10 +1831,10 @@ fn handle(
             let info_bytes = bytes(&mem_path.with_extension("info"));
             let lora_bytes = bytes(&mem_path.with_extension("lora.gguf"));
             let net = match (st.p2p_on, st.net_on) {
-                (false, false) => "выключена (по умолчанию; только явные --p2p/--net)",
-                (true, false) => "инфосфера/адаптеры (--p2p); вклад в эры выключен",
+                (false, false) => "выключена (--offline/--no-p2p/--no-net)",
+                (true, false) => "инфосфера/адаптеры (--p2p); эры локальные",
                 (false, true) => "эры роя (--net); инфосфера выключена",
-                (true, true) => "инфосфера + эры роя (--p2p --net)",
+                (true, true) => "инфосфера + эры роя (по умолчанию)",
             };
             let ttfua_ms = st.ttfua_ms.load(Ordering::Relaxed);
             let ttfua = if ttfua_ms == 0 {
@@ -1911,17 +1923,50 @@ fn handle(
     }
 }
 
+fn print_help() {
+    println!(
+        r#"DI-NET webchat — локальный второй мозг в браузере
+
+Использование:
+  webchat DIR [опции]
+
+  DIR                    каталог памяти (создаётся, права 700)
+  --port N               порт localhost (8080)
+  --model PATH.gguf      локальная GGUF-модель (сборка с llama)
+  --offline              выключить сеть (--no-p2p + --no-net)
+  --no-p2p               не обмениваться инфосферой/адаптерами
+  --no-net               не участвовать в сетевых эрах
+  --dial ADDR            явный сосед, можно повторять
+  --every N              локальная эра каждые N пар (4)
+  --bg N                 период фонового обучения, сек (5)
+  --train-secs N         период head-LoRA на реальной модели, сек (15; 0 = выкл)
+  --lora-share N         период LoRA-релея, сек (3; 0 = выкл)
+  --web N                web-фид фактов, сек (0 = выкл)
+  -h, --help             эта справка
+
+Сеть включена по умолчанию в p2p-сборке. Raw-документы, чат и
+память остаются на устройстве; наружу идут только кадры роя и
+подписанные дельты обучения."#
+    );
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let dir = args.next().unwrap_or_else(|| "./dinet-web-mem".to_string());
+    if dir == "-h" || dir == "--help" {
+        print_help();
+        return;
+    }
     let mut port = 8080u16;
     let mut every = 4u32;
-    let mut bg_secs = 20u64;
+    let mut bg_secs = 5u64;
     let mut web_secs = 0u64;
     #[cfg(feature = "llama")]
-    let mut train_secs = 0u64;
-    let mut p2p_on = false;
-    let mut net_on = false;
+    let mut train_secs = 15u64;
+    // Сеть включена по умолчанию в p2p-сборке; --offline/--no-p2p/--no-net
+    // выключают её обратно. Без фичи p2p сетевые нити не поднимаются.
+    let mut p2p_on = cfg!(feature = "p2p");
+    let mut net_on = cfg!(feature = "p2p");
     let mut dial_addrs: Vec<String> = Vec::new();
     #[cfg(feature = "p2p")]
     let mut lora_secs = 3u64;
@@ -1931,10 +1976,20 @@ fn main() {
         match a.as_str() {
             "--port" => port = args.next().and_then(|v| v.parse().ok()).unwrap_or(8080),
             "--every" => every = args.next().and_then(|v| v.parse().ok()).unwrap_or(4),
-            "--bg" => bg_secs = args.next().and_then(|v| v.parse().ok()).unwrap_or(20),
+            "--bg" => bg_secs = args.next().and_then(|v| v.parse().ok()).unwrap_or(5),
             "--web" => web_secs = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
             "--p2p" => p2p_on = true,
+            "--no-p2p" => p2p_on = false,
             "--net" => net_on = true,
+            "--no-net" => net_on = false,
+            "--offline" => {
+                p2p_on = false;
+                net_on = false;
+            }
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
             "--dial" => {
                 if let Some(v) = args.next().filter(|v| !v.is_empty()) {
                     dial_addrs.push(v);
@@ -2081,12 +2136,13 @@ fn main() {
         #[cfg(feature = "llama")]
         train_loss_x4: AtomicU64::new(u64::MAX),
         #[cfg(feature = "llama")]
-        gguf_path: model_path.map(|s| PathBuf::from(s)),
+        gguf_path: model_path.map(PathBuf::from),
         dir: PathBuf::from(&dir),
         #[cfg(feature = "p2p")]
         lora_count: AtomicU64::new(0),
         p2p_on,
         net_on,
+        net_ready: AtomicBool::new(false),
         ttfua_ms: AtomicU64::new(0),
         #[cfg(feature = "p2p")]
         net_eras: AtomicU64::new(0),
@@ -2187,7 +2243,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("DI-NET чат открыт: http://localhost:{port}  (память: {dir}, эра каждые {every} пар)");
+    println!(
+        "DI-NET чат открыт: http://localhost:{port}  (память: {dir}, эра каждые {every} пар, \
+         сеть: {}{})",
+        if p2p_on || net_on { "ВКЛ" } else { "выкл" },
+        if net_on { " + сетевые эры" } else { "" }
+    );
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
