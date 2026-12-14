@@ -617,10 +617,14 @@ class MainActivity : ComponentActivity() {
     /// → свежий состав + статистика — фон; UI не ждёт сеть (~6с).
     fun probe() {
         bg {
+            // mDNS в LAN: без MulticastLock Android может резать multicast.
+            val lock = Multicast.acquire(this)
             val note = try {
                 Core.probe()
             } catch (e: Throwable) {
                 "ошибка: ${e.message}"
+            } finally {
+                Multicast.release(lock)
             }
             val line = try {
                 Core.swarmStats()

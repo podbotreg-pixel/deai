@@ -243,7 +243,9 @@ crates/dinet-android/build-android.sh
                              # требуется rustup target add aarch64-linux-android x86_64-linux-android
                              # и NDK в ~/Android/Sdk/ndk (линкеры clang с суффиксом API, minSdk 24)
 cd android && ./gradlew assembleDebug
-                             # app-debug.apk; UI: чат (ход микроязыком — реплика
+                             # app-debug.apk (готовый артефакт:
+                             # dist/dinet-android-0.1.0-debug.apk, llama+p2p,
+                             # arm64-v8a и x86_64); UI: чат (ход микроязыком — реплика
                              # отвечает словом, автопары = знание) + экран «Рой»
                              # (переключатель вверху): количественная статистика
                              # роя — адреса, последний состав, «видели N мин
@@ -269,6 +271,10 @@ cd android && ./gradlew assembleDebug
                              # (сетевой) — ТОЛЬКО после явного согласия на
                              # экране «Сеть» (по умолчанию выключено; отзыв
                              # снимает периодику и разовую работу).
+                             # p2p-мост телефона слушает loopback + LAN-IPv4
+                             # (spawn_lan), соседей ищет mDNS; на время
+                             # probe/вклада берётся Android MulticastLock,
+                             # иначе система режет multicast 224.0.0.251.
                              # «Вклад сейчас» — dinet://cmd/bg,
                              # dinet://cmd/net (при согласии),
                              # dinet://cmd/consent?net=on|off (debug)

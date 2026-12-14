@@ -1265,9 +1265,6 @@ mod tests {
     fn peers_kv_and_validation() {
         let dir = tmp("peers");
         let mut core = PhoneCore::open(&dir).unwrap();
-        // согласие включаем явно: проверяем именно гейт адресов, а не consent
-        core.set_net_consent(true).unwrap();
-        assert!(core.net_tick(1).is_err(), "без адресов роя — честная ошибка");
         assert!(core.add_peer("127.0.0.1:notaport").is_err());
         assert!(core.add_peer("example.com:80").is_err(), "хостнеймы не парсим");
         core.add_peer("10.0.2.2:9300").unwrap();

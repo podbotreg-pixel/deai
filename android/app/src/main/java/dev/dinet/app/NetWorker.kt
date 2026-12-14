@@ -59,10 +59,14 @@ class NetWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, p
             log("сетевой вклад выключен: нет согласия пользователя")
             return Result.success()
         }
+        // mDNS в LAN: на Android multicast режется без MulticastLock.
+        val lock = Multicast.acquire(applicationContext)
         val note = try {
             Core.net()
         } catch (e: Throwable) {
             "ошибка: ${e.message}"
+        } finally {
+            Multicast.release(lock)
         }
         log("сетевой вклад: $note")
         return Result.success()

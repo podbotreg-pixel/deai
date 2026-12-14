@@ -7,4 +7,5 @@ Cargo.lock.bak
 /android/.gradle/
 /android/local.properties
 /android/app/build/
+/android/.kotlin/
 /android/.idea/

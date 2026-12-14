@@ -38,6 +38,11 @@ impl PhoneCore {
     /// Гейт согласия стоит ПЕРВЫМ: без `рой:consent_net=1` не поднимается
     /// мост и не отправляется ни один кадр. Это инвариант ядра, а не только
     /// UI: deep-link/воркер/чужой вызов не обойдут выключенный тумблер.
+    ///
+    /// Мост поднимается через `spawn_lan` (loopback + все LAN-IPv4):
+    /// mDNS в libp2p не отдаёт соседу loopback-адрес, поэтому один
+    /// `0.0.0.0` без реальных IP молчал. Адреса из «рой:peers» — явный
+    /// bootstrap; остальных соседей в той же Wi-Fi сети мост находит сам.
     pub fn net_tick(&mut self, max_eras: u32) -> Result<String, String> {
         if !self.net_consent() {
             return Err(
@@ -47,15 +52,8 @@ impl PhoneCore {
             );
         }
         let addrs = self.peers();
-        if addrs.is_empty() {
-            return Err("нет адресов роя — добавить: dinet://cmd/peer?addr=ip:порт".into());
-        }
-        let mut bridge = dinet_p2p::GossipBridge::spawn_on(
-            self.node.id,
-            self.node_seed,
-            "/ip4/0.0.0.0/tcp/0",
-        )
-        .map_err(|e| format!("мост не поднялся: {e}"))?;
+        let mut bridge = dinet_p2p::GossipBridge::spawn_lan(self.node.id, self.node_seed)
+            .map_err(|e| format!("мост не поднялся: {e}"))?;
         for a in &addrs {
             let _ = bridge.dial_str(a);
         }
@@ -138,15 +136,11 @@ impl PhoneCore {
     /// честный ответ «рой не отвечает».
     pub fn net_probe(&mut self) -> Result<String, String> {
         let addrs = self.peers();
-        if addrs.is_empty() {
-            return Err("нет адресов роя — добавить: dinet://cmd/peer?addr=ip:порт".into());
-        }
-        let mut bridge = dinet_p2p::GossipBridge::spawn_on(
-            self.node.id,
-            self.node_seed,
-            "/ip4/0.0.0.0/tcp/0",
-        )
-        .map_err(|e| format!("мост не поднялся: {e}"))?;
+        // spawn_lan, как в webchat/OpenAI API: loopback + LAN-IPv4, чтобы
+        // mDNS мог вернуть соседу reachable-адрес. Без явных адресов
+        // «рой:peers» probe всё равно ищет соседей в локальной сети.
+        let mut bridge = dinet_p2p::GossipBridge::spawn_lan(self.node.id, self.node_seed)
+            .map_err(|e| format!("мост не поднялся: {e}"))?;
         for a in &addrs {
             let _ = bridge.dial_str(a);
         }
@@ -193,13 +187,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// Probe без адресов — честная ошибка (экран «Рой» подскажет, что
-    /// добавить адреса deep-link'ом).
+    /// Probe без адресов не падает, а честно ищет соседей через mDNS и
+    /// возвращает «рой не отвечает» (в тестовой среде соседей нет).
     #[test]
-    fn probe_err_without_addrs() {
+    fn probe_without_addrs_reports_honest_offline() {
+        let _net = dinet_testkit::lock_net();
         let dir = tmp("probe-noaddrs");
         let mut core = PhoneCore::open(&dir).unwrap();
-        assert!(core.net_probe().is_err());
+        let note = core.net_probe().unwrap();
+        assert!(note.contains("рой не отвечает"), "note: {note}");
     }
 
     /// Probe поверх РЕАЛЬНОГО TCP: два узла роя (loopback, Hello-волна)

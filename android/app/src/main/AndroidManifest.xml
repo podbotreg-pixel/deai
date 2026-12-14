@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- M3 шаг 3: сетевой вклад — dial роя (libp2p TCP) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- mDNS-обнаружение соседей в LAN: приём multicast (224.0.0.251:5353) -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <application
         android:label="DI-NET"
