@@ -82,16 +82,21 @@ smoke: Qwen2.5-3B — 9/9, 1.5B — 8/9, SmolLM2-135M — 2/9.
 AI-кодинг через OpenAI-совместимый API (локально, loopback, без аккаунта):
 `cargo run --release -p dinet-openai -- --model PATH.gguf`, затем base URL
 `http://127.0.0.1:8787/v1` и model id из `GET /v1/models`.
-v2g: `/v1/models`, `/v1/chat/completions` (stream → SSE,
+v3: `/v1/models`, `/v1/chat/completions` (stream → SSE,
 `stream_options.include_usage`, `tools`/`tool_calls` через промпт-протокол,
 `tool_choice` auto/none/required/именованный,
 `response_format=json_object` через настоящую GBNF-грамматику, `n` 1..8),
-`/v1/completions` (stream, `suffix` → FIM, если модель умеет, `n` 1..8).
-Инструменты исполняет клиент; SSE с tools/JSON буферизуется. Варианты
-`n>1` считаются последовательно и локально (рой не спрашивается),
-usage суммируется честно. Проверено официальным Python SDK OpenAI на
-Qwen2.5-1.5B, включая tool-result loop; JSON, strict tool_choice и
-`n>1` — живыми прогонами. С фичей `p2p` сеть включена по умолчанию:
+`/v1/completions` (stream, `suffix` → FIM, если модель умеет, `n` 1..8),
+`/v1/embeddings` — локальные эмбеддинги GGUF для RAG кода: mean pooling
+последних скрытых состояний + L2-нормализация, строка или до 64 строк,
+`encoding_format=float|base64`. Рой в эмбеддингах не участвует, toy-режим
+честно отвечает `400`; `dimensions` и `user` отклоняются, лимит одного
+входа — `--ctx` токенов. Инструменты исполняет клиент; SSE с tools/JSON
+буферизуется. Варианты `n>1` считаются последовательно и локально (рой не
+спрашивается), usage суммируется честно. Проверено официальным Python SDK
+OpenAI на Qwen2.5-1.5B, включая tool-result loop; JSON, strict
+tool_choice, `n>1` и эмбеддинги — живыми прогонами. С фичей `p2p` сеть
+включена по умолчанию:
 сервер спрашивает рой (`--swarm`) и отдаёт свой compute (`--swarm-serve`);
 `--no-swarm`/`--no-swarm-serve` выключают это независимо. При отсутствии
 соседей — локальный fallback. `--swarm-select reputation` выбирает
@@ -134,9 +139,10 @@ crates/
   dinet-train/        train-cpp: дообучение настоящей llama.cpp — LoRA-дельта головы,
                       экспорт в adapter-GGUF
   dinet-llama/        llama.cpp (GGUF Q4): `LlamaChatModel` — тот же трейт `ChatModel`
-  dinet-openai/       M5 v2g: OpenAI-совместимый API на loopback (`/v1/models`,
+  dinet-openai/       M5 v3: OpenAI-совместимый API на loopback (`/v1/models`,
                       `/v1/chat/completions` со SSE и tools/tool_calls,
-                      `/v1/completions` с FIM); std-only HTTP/JSON, без аккаунтов;
+                      `/v1/completions` с FIM, `/v1/embeddings` для RAG);
+                      std-only HTTP/JSON, без аккаунтов;
                       с фичей p2p сеть ВКЛ по умолчанию (`--no-swarm`/
                       `--no-swarm-serve` — opt-out), выбор узла по локальной
                       репутации, обмен подписанными наблюдениями (opt-in),
@@ -219,9 +225,10 @@ cargo run -p dinet-llama --bin llamachat -- /tmp/opencode/gemma270m.gguf "При
                              # LlamaChatModel реализует ТОТ ЖЕ трейт ChatModel, что и
                              # микроязыковая сеть роя (webchat/Qt-клиент подложит её флагом)
 cargo run --release -p dinet-openai -- --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
-                             # M5 v2g: OpenAI-совместимый API только на 127.0.0.1:8787;
+                             # M5 v3: OpenAI-совместимый API только на 127.0.0.1:8787;
                              # /v1/models, чат SSE, tools/tool_calls, строгий tool_choice,
-                             # JSON-грамматика, n=1..8 и /v1/completions (stream, FIM);
+                             # JSON-грамматика, n=1..8, /v1/completions (stream, FIM)
+                             # и /v1/embeddings (локальный RAG кода, float/base64);
                              # без аккаунтов; base URL для IDE-клиентов —
                              # http://127.0.0.1:8787/v1
 cargo run --release -p dinet-openai --features p2p -- --swarm-peer 127.0.0.1:9888

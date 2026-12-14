@@ -584,7 +584,7 @@ design partners, один-два убедительных сценария и д
   умолчанию с `--offline`/`--no-swarm`/`--no-swarm-serve`; Android/Qt —
   opt-in: тумблер, durable-флаг «рой:consent_net», гейт в ядре
   `net_tick`.
-- [x] OpenAI-совместимый API v0/v2g (`dinet-openai`, `docs/OPENAI-API.md`):
+- [x] OpenAI-совместимый API v0/v3 (`dinet-openai`, `docs/OPENAI-API.md`):
   loopback `/v1/models`; `/v1/chat/completions` без стрима и со SSE
   (`stream_options.include_usage`, `[DONE]`); `/v1/completions` с сырым
   промптом, `suffix`/FIM и стримом; bearer-токен, per-request
@@ -631,11 +631,14 @@ design partners, один-два убедительных сценария и д
   `not_benchmark:true`, `pass/clean/total`, SHA-256 модели) и
   `--quality-gate N` — роль сервера только выше порога; при провале
   локальный чат и запросы к рою работают. Живьём на SmolLM2-135M:
-  2/9, gate 9 выключил `swarm_serve`. Debian-пакет
-  `dist/dinet_0.1.0_amd64.deb` ставит webchat, API и обёртку `dinet`.
-  Полноценный quality-eval (факты/галлюцинации/вредность/human-judge)
-  и гейт ролей по общему снапшоту — дальше. Continue/Cline/Aider —
-  ещё нет.
+  2/9, gate 9 выключил `swarm_serve`. v3: `/v1/embeddings` на GGUF
+  (mean pooling + L2, строка или до 64 строк, float/base64; только
+  локально, toy → 400); живьём Qwen2.5-1.5B — dim 1536, косинус
+  related/unrelated 0.974/0.217, SmolLM2-135M — 27,1 мс/строку.
+  Debian-пакет `dist/dinet_0.1.0_amd64.deb` ставит webchat, API и
+  обёртку `dinet`. Полноценный quality-eval (факты/галлюцинации/
+  вредность/human-judge) и гейт ролей по общему снапшоту — дальше.
+  Continue/Cline/Aider — ещё нет.
 
 ### 31–60 дней: «Первый живой вклад»
 

@@ -44,7 +44,7 @@ cargo run --release -p dinet-llama --bin llm-quality -- \
 используется, модель и ответы остаются на машине. Код возврата: 0 — зонд
 отработал (даже если задачи провалены), 1 — runtime-ошибка, 2 — аргументы.
 
-Тот же зонд встроен в OpenAI-совместимый API (v2g):
+Тот же зонд встроен в OpenAI-совместимый API (с v2g; текущий контракт — v3):
 `dinet-openai --model PATH --quality-probe` показывает сводку в
 `/health` и `/v1/models` без второй копии весов, `--quality-gate N`
 включает роль `--swarm-serve` только при `pass >= N`, а

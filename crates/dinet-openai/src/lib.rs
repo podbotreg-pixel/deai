@@ -1,10 +1,11 @@
-//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v2g).
+//! OpenAI-совместимый loopback API для локальной модели DI-NET (M5 v3).
 //!
 //! Маршруты: `GET /v1/models`, `POST /v1/chat/completions` (обычный и
 //! SSE-стриминг, `tools`/`tool_calls`), `POST /v1/completions` (сырой
-//! промпт, FIM через `suffix`, стриминг), `GET /health`. Сервер слушает
-//! только loopback, аккаунтов/биллинга/телеметрии нет; тело запроса и
-//! ответа не логируется.
+//! промпт, FIM через `suffix`, стриминг), `POST /v1/embeddings`
+//! (эмбеддинги GGUF-модели для локального RAG кода), `GET /health`.
+//! Сервер слушает только loopback, аккаунтов/биллинга/телеметрии нет;
+//! тело запроса и ответа не логируется.
 //!
 //! Инструменты — честный промпт-протокол `<tool_call>`: llama.cpp 0.1.160
 //! не передаёт `tools` в Jinja-шаблон, поэтому сервер сам добавляет
@@ -21,11 +22,12 @@
 //! с потолками вклада. v2g: сеть (запросы к рою и приём) включена по
 //! умолчанию в p2p-сборке (`--no-swarm`/`--no-swarm-serve` выключают),
 //! `--quality-probe` измеряет 9 rule-based задач локально, `--quality-gate`
-//! не даёт включить роль сервера ниже порога. Embeddings — дальше.
+//! не даёт включить роль сервера ниже порога. v3: `/v1/embeddings` на
+//! GGUF (mean pooling + L2, батчи, `float`/`base64`), toy честно 400.
 //! Неподдержанное отклоняется явно, а не игнорируется.
 
 use dinet_chat::{ChatModel, ToyChatModel};
-use dinet_llama::{GenOptions, GenStats, LlamaChatModel};
+use dinet_llama::{Embedding, GenOptions, GenStats, LlamaChatModel};
 use std::io::{Read, Write};
 
 #[cfg(feature = "p2p")]
@@ -41,6 +43,8 @@ pub const MAX_HEADER: usize = 64 * 1024;
 pub const MAX_BODY: usize = 1024 * 1024;
 /// Дефолтный лимит генерации, если запрос не задал `max_tokens`.
 pub const DEFAULT_MAX_TOKENS: usize = 128;
+/// Версия контракта API: показывается в `/health` и `dinet.api` модели.
+pub const API_VERSION: &str = "v3";
 
 // ---------------------------------------------------------------------------
 // Модель
@@ -189,6 +193,23 @@ impl Backend {
                 None => self.complete_prompt(prompt, gen),
             },
         }
+    }
+
+    /// Эмбеддинги текстов для локального RAG. У toy их нет: честная
+    /// ошибка, а не псевдовектор из хеша.
+    pub fn embed_texts(&mut self, texts: &[String]) -> Result<Vec<Embedding>, String> {
+        match self {
+            Backend::Toy(_) => Err(
+                "embeddings: toy-режим не считает векторы; укажите --model PATH.gguf"
+                    .to_string(),
+            ),
+            Backend::Llama(m) => m.embed_texts(texts),
+        }
+    }
+
+    /// Может ли бэкенд считать настоящие эмбеддинги (только GGUF).
+    pub fn embeddings_supported(&self) -> bool {
+        matches!(self, Backend::Llama(_))
     }
 
     /// Потоковый ход по сообщениям: куски — уже валидный UTF-8.
@@ -605,11 +626,12 @@ impl Shared {
     pub fn handle(&self, req: &Request) -> Reply {
         if req.path == "/health" || req.path == "/" {
             return Reply::Json(Response::ok(format!(
-                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":\"v2g\",\
+                "{{\"status\":\"ok\",\"service\":\"dinet-openai\",\"api\":{},\
                  \"model\":{},\"network\":{},\"swarm_serve\":{},\
                  \"selection\":{},\"known_servers\":{},\"rep_gossip\":{},\
                  \"gossip_reporters\":{},\"gossip_peers\":{},\
                  \"quality\":{},\"quality_source\":{},\"quality_gate\":{}}}",
+                json_str(API_VERSION),
                 json_str(&self.cfg.model_name),
                 json_str(self.network_label()),
                 self.serve_label(),
@@ -651,6 +673,7 @@ impl Shared {
             }
             ("POST", "/v1/chat/completions") => self.chat(req),
             ("POST", "/v1/completions") => self.completions(req),
+            ("POST", "/v1/embeddings") => self.embeddings(req),
             (_, path) if path.starts_with("/v1/") => Reply::Json(Response::error(
                 404,
                 &format!("неизвестный маршрут: {path}"),
@@ -668,13 +691,14 @@ impl Shared {
         };
         format!(
             "{{\"id\":{},\"object\":\"model\",\"created\":{},\"owned_by\":\"dinet\",\
-             \"dinet\":{{\"backend\":{},\"prompt_mode\":{},\"network\":{},\
+             \"dinet\":{{\"api\":{},\"backend\":{},\"prompt_mode\":{},\"network\":{},\
              \"swarm_serve\":{},\"selection\":{},\"known_servers\":{},\
              \"rep_gossip\":{},\"gossip_reporters\":{},\"gossip_peers\":{},\
              \"cost\":0,\"quality\":{},\"quality_source\":{},\
              \"quality_gate\":{}}}}}",
             json_str(&self.cfg.model_name),
             self.created,
+            json_str(API_VERSION),
             json_str(backend),
             json_str(prompt_mode),
             json_str(self.network_label()),
@@ -1028,6 +1052,96 @@ impl Shared {
             completion,
             prompt + completion
         )))
+    }
+
+    /// `POST /v1/embeddings`: локальные эмбеддинги для RAG кода.
+    /// Рой не участвует: вектор считается только на этом устройстве.
+    fn embeddings(&self, req: &Request) -> Reply {
+        let parsed = match parse_embeddings_request(&req.body) {
+            Ok(p) => p,
+            Err(e) => {
+                return Reply::Json(Response::error(
+                    400,
+                    &e,
+                    "invalid_request_error",
+                    Some("invalid_input"),
+                ));
+            }
+        };
+        if let Some(resp) = self.model_mismatch(&parsed.model) {
+            return Reply::Json(resp);
+        }
+        if !self.lock_backend().embeddings_supported() {
+            return Reply::Json(Response::error(
+                400,
+                "embeddings не поддержаны toy-режимом: укажите --model PATH.gguf",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+            ));
+        }
+        let embeddings = {
+            let mut backend = self.lock_backend();
+            match backend.embed_texts(&parsed.inputs) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Ошибки входа llama-слоя начинаются с `embeddings[`;
+                    // остальное — сбой модели/контекста.
+                    let input_error =
+                        e.starts_with("embeddings[") || e.starts_with("embeddings:");
+                    let (status, kind, code) = if input_error {
+                        (400, "invalid_request_error", Some("invalid_input"))
+                    } else {
+                        (500, "server_error", None)
+                    };
+                    return Reply::Json(Response::error(status, &e, kind, code));
+                }
+            }
+        };
+        Reply::Json(Response::ok(
+            self.embeddings_json(&embeddings, parsed.format),
+        ))
+    }
+
+    /// OpenAI-форма ответа: `object:list`, `data[]` с индексом,
+    /// `embedding` (float-массив или base64) и честный `usage`.
+    fn embeddings_json(&self, embeddings: &[Embedding], format: EmbeddingFormat) -> String {
+        let mut data = String::with_capacity(embeddings.len() * 64);
+        for (index, e) in embeddings.iter().enumerate() {
+            if index > 0 {
+                data.push(',');
+            }
+            let embedding = match format {
+                EmbeddingFormat::Float => {
+                    let mut s = String::with_capacity(e.vector.len() * 12 + 2);
+                    s.push('[');
+                    for (i, x) in e.vector.iter().enumerate() {
+                        if i > 0 {
+                            s.push(',');
+                        }
+                        s.push_str(&x.to_string());
+                    }
+                    s.push(']');
+                    s
+                }
+                EmbeddingFormat::Base64 => {
+                    let mut bytes = Vec::with_capacity(e.vector.len() * 4);
+                    for x in &e.vector {
+                        bytes.extend_from_slice(&x.to_le_bytes());
+                    }
+                    json_str(&base64_encode(&bytes))
+                }
+            };
+            data.push_str(&format!(
+                "{{\"object\":\"embedding\",\"index\":{index},\
+                 \"embedding\":{embedding}}}"
+            ));
+        }
+        let tokens: usize = embeddings.iter().map(|e| e.tokens).sum();
+        format!(
+            "{{\"object\":\"list\",\"data\":[{data}],\"model\":{},\
+             \"usage\":{{\"prompt_tokens\":{tokens},\"total_tokens\":{tokens}}}}}",
+            json_str(&self.cfg.model_name)
+        )
     }
 
     /// Записать SSE-поток в сокет (или в Vec<u8> в тестах). Заголовки
@@ -2139,6 +2253,34 @@ fn json_str(s: &str) -> String {
     out
 }
 
+/// Base64 (RFC 4648, стандартный алфавит) для `encoding_format=base64`.
+/// OpenAI отдаёт в base64 little-endian f32, поэтому порядок байт задаёт
+/// вызывающий, а не эта функция.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Разбор OpenAI chat-запроса
 // ---------------------------------------------------------------------------
@@ -2193,6 +2335,22 @@ pub struct CompletionRequest {
     n: usize,
     stream: bool,
     include_usage: bool,
+}
+
+/// Формат `embedding` в ответе `/v1/embeddings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbeddingFormat {
+    /// JSON-массив чисел (по умолчанию).
+    Float,
+    /// base64 от little-endian f32 — как у OpenAI/клиентов вроде LangChain.
+    Base64,
+}
+
+#[derive(Debug)]
+pub struct EmbeddingRequest {
+    model: Option<String>,
+    inputs: Vec<String>,
+    format: EmbeddingFormat,
 }
 
 /// Поля, общие для `/v1/chat/completions` и `/v1/completions`.
@@ -3055,6 +3213,98 @@ fn parse_completion_request(
     })
 }
 
+/// Лимиты embeddings-запроса: одна пачка не должна превращаться в
+/// минуты счёта и мегабайты векторов. Тело целиком и так ≤1 МиБ.
+const MAX_EMBED_INPUTS: usize = 64;
+const MAX_EMBED_CHARS: usize = 32 * 1024;
+
+fn validate_embed_text(s: &str, index: Option<usize>) -> Result<String, String> {
+    let label = match index {
+        Some(i) => format!("input[{i}]"),
+        None => "input".to_string(),
+    };
+    if s.trim().is_empty() {
+        return Err(format!("{label}: пустая строка"));
+    }
+    if s.chars().count() > MAX_EMBED_CHARS {
+        return Err(format!(
+            "{label}: длиннее {MAX_EMBED_CHARS} символов; разбейте текст"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+/// Разбор `POST /v1/embeddings`. Поддержаны `input` строкой или массивом
+/// строк (до 64), `encoding_format=float|base64`; массивы токенов,
+/// `dimensions` и `user` отклоняются явно: сервер не токенизирует за
+/// клиента и не ведёт аккаунтов.
+fn parse_embeddings_request(body: &[u8]) -> Result<EmbeddingRequest, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("тело не UTF-8: {e}"))?;
+    let root = parse_json(text)?;
+    if !matches!(root, Json::Object(_)) {
+        return Err("тело должно быть JSON-объектом".to_string());
+    }
+    let model = match root.get("model") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return Err("model должен быть непустой строкой".to_string()),
+    };
+    if root
+        .get("dimensions")
+        .is_some_and(|v| !matches!(v, Json::Null))
+    {
+        return Err(
+            "dimensions не поддержан: размерность задаёт загруженная модель".to_string(),
+        );
+    }
+    if root.get("user").is_some_and(|v| !matches!(v, Json::Null)) {
+        return Err("user не поддержан: аккаунтов и идентификаторов нет".to_string());
+    }
+    let format = match root.get("encoding_format") {
+        None | Some(Json::Null) => EmbeddingFormat::Float,
+        Some(Json::String(s)) if s == "float" => EmbeddingFormat::Float,
+        Some(Json::String(s)) if s == "base64" => EmbeddingFormat::Base64,
+        Some(Json::String(s)) => {
+            return Err(format!(
+                "encoding_format={s:?}: доступны float/base64"
+            ));
+        }
+        Some(_) => return Err("encoding_format: нужна строка".to_string()),
+    };
+    let input = root
+        .get("input")
+        .ok_or_else(|| "input: нужна строка или массив строк".to_string())?;
+    let inputs = match input {
+        Json::String(s) => vec![validate_embed_text(s, None)?],
+        Json::Array(items) => {
+            if items.is_empty() {
+                return Err("input: нужен непустой массив строк".to_string());
+            }
+            if items.len() > MAX_EMBED_INPUTS {
+                return Err(format!(
+                    "input: не больше {MAX_EMBED_INPUTS} строк за запрос"
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (i, v) in items.iter().enumerate() {
+                match v {
+                    Json::String(s) => out.push(validate_embed_text(s, Some(i))?),
+                    Json::Array(_) => {
+                        return Err(format!(
+                            "input[{i}]: массивы токенов не поддержаны; нужна строка"
+                        ));
+                    }
+                    _ => return Err(format!("input[{i}]: нужна строка")),
+                }
+            }
+            out
+        }
+        Json::Null => return Err("input: нужна строка или массив строк".to_string()),
+        _ => return Err("input: нужна строка или массив строк".to_string()),
+    };
+    Ok(EmbeddingRequest { model, inputs, format })
+}
+
 fn as_u64(v: &Json) -> Option<u64> {
     let n = v.as_f64()?;
     if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 {
@@ -3404,6 +3654,15 @@ mod tests {
     fn json_str_escapes_control_and_quotes() {
         assert_eq!(json_str("a\"b\\c\n\t\u{1}"), "\"a\\\"b\\\\c\\n\\t\\u0001\"");
         assert_eq!(json_str("Привет"), "\"Привет\"");
+    }
+
+    #[test]
+    fn base64_encoding_matches_rfc4648() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(&[0xFB, 0xFF, 0xFE]), "+//+");
     }
 
     #[test]
@@ -3874,6 +4133,7 @@ mod tests {
         let list = json_reply(shared.handle(&req("GET", "/v1/models", "")));
         assert_eq!(list.status, 200);
         assert!(list.body.contains("\"id\":\"toy-v0\""), "{}", list.body);
+        assert!(list.body.contains("\"api\":\"v3\""), "{}", list.body);
         assert!(list.body.contains("\"backend\":\"toy\""), "{}", list.body);
         assert!(list.body.contains("\"network\":\"off\""), "{}", list.body);
         assert!(list.body.contains("\"selection\":\"off\""), "{}", list.body);
@@ -4083,6 +4343,131 @@ mod tests {
     }
 
     #[test]
+    fn embeddings_request_parses_string_array_and_formats() {
+        let one = parse_embeddings_request(
+            br#"{"model":"toy-v0","input":"fn main() {}"}"#,
+        )
+        .expect("строка");
+        assert_eq!(one.model.as_deref(), Some("toy-v0"));
+        assert_eq!(one.inputs, vec!["fn main() {}".to_string()]);
+        assert_eq!(one.format, EmbeddingFormat::Float);
+
+        let batch = parse_embeddings_request(
+            br#"{"input":["a","b"],"encoding_format":"base64"}"#,
+        )
+        .expect("массив строк");
+        assert_eq!(batch.inputs, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(batch.format, EmbeddingFormat::Base64);
+
+        let nulls = parse_embeddings_request(
+            br#"{"input":"x","encoding_format":null,"dimensions":null,"user":null}"#,
+        )
+        .expect("null-поля как отсутствие");
+        assert_eq!(nulls.format, EmbeddingFormat::Float);
+    }
+
+    #[test]
+    fn embeddings_request_rejects_invalid_and_unsupported() {
+        for (needle, body) in [
+            ("input", r#"{}"#),
+            ("input", r#"{"input":null}"#),
+            ("input", r#"{"input":""}"#),
+            ("input", r#"{"input":"   "}"#),
+            ("input", r#"{"input":[]}"#),
+            ("input[0]", r#"{"input":[123]}"#),
+            ("input[0]", r#"{"input":[["tok"]]}"#),
+            ("input[1]", r#"{"input":["a",null]}"#),
+            ("encoding_format", r#"{"input":"x","encoding_format":"hex"}"#),
+            ("encoding_format", r#"{"input":"x","encoding_format":5}"#),
+            ("dimensions", r#"{"input":"x","dimensions":256}"#),
+            ("user", r#"{"input":"x","user":"me"}"#),
+            ("model", r#"{"input":"x","model":5}"#),
+        ] {
+            let err = parse_embeddings_request(body.as_bytes()).expect_err(body);
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        assert!(parse_embeddings_request(b"").is_err());
+        assert!(parse_embeddings_request(b"[]").is_err());
+        assert!(parse_embeddings_request(br#"{"input":"x","model":""}"#).is_err());
+
+        let many = vec!["\"x\""; MAX_EMBED_INPUTS + 1].join(",");
+        let body = format!("{{\"input\":[{many}]}}");
+        let err = parse_embeddings_request(body.as_bytes()).expect_err("слишком много");
+        assert!(err.contains("не больше"), "{err}");
+
+        let long = "x".repeat(MAX_EMBED_CHARS + 1);
+        let body = format!("{{\"input\":\"{long}\"}}");
+        let err = parse_embeddings_request(body.as_bytes()).expect_err("слишком длинно");
+        assert!(err.contains("длиннее"), "{err}");
+    }
+
+    #[test]
+    fn embeddings_toy_is_explicit_400_and_model_mismatch_404() {
+        let shared = toy();
+        let ok = json_reply(shared.handle(&req(
+            "POST",
+            "/v1/embeddings",
+            r#"{"input":"fn main() {}"}"#,
+        )));
+        assert_eq!(ok.status, 400, "{}", ok.body);
+        assert!(ok.body.contains("toy-режим"), "{}", ok.body);
+        assert!(ok.body.contains("--model"), "{}", ok.body);
+
+        let wrong = json_reply(shared.handle(&req(
+            "POST",
+            "/v1/embeddings",
+            r#"{"model":"gpt-4","input":"x"}"#,
+        )));
+        assert_eq!(wrong.status, 404, "{}", wrong.body);
+
+        let bad = json_reply(shared.handle(&req(
+            "POST",
+            "/v1/embeddings",
+            r#"{"input":[]}"#,
+        )));
+        assert_eq!(bad.status, 400, "{}", bad.body);
+        assert!(bad.body.contains("input"), "{}", bad.body);
+    }
+
+    #[test]
+    fn embeddings_response_shape_and_base64_bytes() {
+        let shared = toy();
+        let embs = vec![
+            Embedding { vector: vec![0.6, 0.8], tokens: 4 },
+            Embedding { vector: vec![-1.0, 0.0], tokens: 3 },
+        ];
+        let body = shared.embeddings_json(&embs, EmbeddingFormat::Float);
+        let root = parse_json(&body).expect("json");
+        assert_eq!(root.get("object").and_then(Json::as_str), Some("list"));
+        assert_eq!(root.get("model").and_then(Json::as_str), Some("toy-v0"));
+        let data = root.get("data").and_then(Json::as_array).expect("data");
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0].get("object").and_then(Json::as_str), Some("embedding"));
+        assert_eq!(data[0].get("index").and_then(as_u64), Some(0));
+        assert_eq!(data[1].get("index").and_then(as_u64), Some(1));
+        let first = data[0].get("embedding").and_then(Json::as_array).expect("vector");
+        assert_eq!(first.len(), 2);
+        assert!((first[0].as_f64().unwrap() - 0.6).abs() < 1e-6);
+        assert!((first[1].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        let usage = root.get("usage").expect("usage");
+        assert_eq!(usage.get("prompt_tokens").and_then(as_u64), Some(7));
+        assert_eq!(usage.get("total_tokens").and_then(as_u64), Some(7));
+
+        let body = shared.embeddings_json(&embs, EmbeddingFormat::Base64);
+        let root = parse_json(&body).expect("base64 json");
+        let data = root.get("data").and_then(Json::as_array).expect("data");
+        let encoded = data[0]
+            .get("embedding")
+            .and_then(Json::as_str)
+            .expect("base64-строка");
+        let mut bytes = Vec::new();
+        for x in &embs[0].vector {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        assert_eq!(encoded, base64_encode(&bytes));
+    }
+
+    #[test]
     fn chat_stream_emits_chunks_finish_and_done() {
         let shared = toy();
         let body = r#"{"model":"toy-v0","messages":[{"role":"user","content":"привет"}],
@@ -4137,7 +4522,7 @@ mod tests {
         let shared = toy();
         let health = json_reply(shared.handle(&req("GET", "/health", "")));
         assert_eq!(health.status, 200);
-        assert!(health.body.contains("\"api\":\"v2g\""), "{}", health.body);
+        assert!(health.body.contains("\"api\":\"v3\""), "{}", health.body);
         assert!(health.body.contains("\"network\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"selection\":\"off\""), "{}", health.body);
         assert!(health.body.contains("\"known_servers\":0"), "{}", health.body);

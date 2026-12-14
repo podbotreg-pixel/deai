@@ -88,7 +88,7 @@ impl Default for Args {
 }
 
 fn usage() -> &'static str {
-    "DI-NET OpenAI-совместимый API v2g (локально, loopback)\n\
+    "DI-NET OpenAI-совместимый API v3 (локально, loopback)\n\
      \n\
      Использование:\n\
        dinet-openai [--model PATH.gguf] [--model-name NAME] [опции]\n\
@@ -98,7 +98,8 @@ fn usage() -> &'static str {
        --model-name NAME   id модели в /v1/models (по умолчанию имя файла)\n\
        --listen ADDR       адрес, только loopback (по умолчанию 127.0.0.1:8787)\n\
        --threads N         потоков инференса, 1..256 (2)\n\
-       --ctx N             контекст, 128..8192 (2048)\n\
+       --ctx N             контекст, 128..8192 (2048); лимит токенов\n\
+                           одного входа /v1/embeddings\n\
        --max-tokens N      дефолтный лимит ответа, 1..ctx-4 (128)\n\
        --temp F            дефолтная температура, 0..2 (0.2)\n\
        --token TOKEN       локальный bearer-токен (или DINET_OPENAI_TOKEN)\n\
@@ -126,7 +127,8 @@ fn usage() -> &'static str {
      \n\
      Маршруты: GET /v1/models, POST /v1/chat/completions (stream=true — SSE,\n\
      tools/tool_calls — промпт-протокол, исполняет клиент),\n\
-     POST /v1/completions (stream, suffix/FIM — если модель умеет).\n\
+     POST /v1/completions (stream, suffix/FIM — если модель умеет),\n\
+     POST /v1/embeddings (input строкой или массивом строк, float/base64).\n\
      \n\
      Пример:\n\
        dinet-openai --model ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf\n\
@@ -489,7 +491,7 @@ fn run(args: Args) -> Result<(), String> {
 
     let listener = TcpListener::bind(addr)
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    eprintln!("[openai] DI-NET OpenAI API v2g: http://{addr}/v1");
+    eprintln!("[openai] DI-NET OpenAI API v3: http://{addr}/v1");
     eprintln!(
         "[openai] модель: {model_name}; сеть: {}; приём роя: {}; loopback-only",
         if args.swarm { "swarm" } else { "off" },

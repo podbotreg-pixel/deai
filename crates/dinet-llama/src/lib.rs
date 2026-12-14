@@ -200,6 +200,34 @@ pub struct GenOptions {
     pub json: bool,
 }
 
+/// Результат эмбеддинга текста: L2-нормализованный вектор и число
+/// токенов, которые реально прошли через модель (usage).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Embedding {
+    pub vector: Vec<f32>,
+    pub tokens: usize,
+}
+
+/// L2-нормализация на месте; NaN/∞ и нулевая норма — ошибка, а не
+/// «вектор из нулей»: такой ответ нельзя молча отдавать как эмбеддинг.
+fn l2_normalize(vector: &mut [f32]) -> Result<(), String> {
+    let mut sum = 0.0f64;
+    for &x in vector.iter() {
+        if !x.is_finite() {
+            return Err("embeddings-vector: нечисловое значение".to_string());
+        }
+        sum += f64::from(x) * f64::from(x);
+    }
+    let norm = sum.sqrt();
+    if !norm.is_finite() || norm < 1e-12 {
+        return Err("embeddings-vector: нулевая норма".to_string());
+    }
+    for x in vector.iter_mut() {
+        *x = (f64::from(*x) / norm) as f32;
+    }
+    Ok(())
+}
+
 /// GBNF: ровно один JSON-объект — проверенная `json.gbnf` из
 /// llama-cpp-2 0.1.160, дословно (компактный JSON, без пробельных
 /// правил). Грамматика ограничивает декодер структурно.
@@ -632,6 +660,88 @@ impl LlamaChatModel {
             suffix,
             piece(v.fim_mid())
         ))
+    }
+
+    /// Эмбеддинг одного текста (RAG кода / поиск): см. [`Self::embed_texts`].
+    pub fn embed_text(&mut self, text: &str) -> Result<Embedding, String> {
+        let inputs = [text.to_string()];
+        let mut out = self.embed_texts(&inputs)?;
+        out.pop()
+            .ok_or_else(|| "embeddings: пустой результат".to_string())
+    }
+
+    /// Эмбеддинги пачки текстов. На вызов создаётся один контекст
+    /// llama.cpp с `LLAMA_POOLING_TYPE_MEAN` и включёнными embeddings:
+    /// модель отдаёт mean-pool последних скрытых состояний (после
+    /// финальной нормы) для каждой последовательности; результат
+    /// L2-нормализуется. Тексты считаются последовательно, KV-кэш
+    /// очищается между ними, поэтому память не растёт от размера пачки.
+    /// Пустой текст и вход длиннее `ctx_len` токенов отклоняются до
+    /// создания контекста (ошибка начинается с `embeddings[`).
+    pub fn embed_texts(&mut self, texts: &[String]) -> Result<Vec<Embedding>, String> {
+        if texts.is_empty() {
+            return Err("embeddings: пустой список входов".to_string());
+        }
+        let limit = self.opts.ctx_len as usize;
+        let mut tokenized: Vec<Vec<LlamaToken>> = Vec::with_capacity(texts.len());
+        let mut max_tokens = 0usize;
+        for (i, text) in texts.iter().enumerate() {
+            if text.trim().is_empty() {
+                return Err(format!("embeddings[{i}]: пустой текст"));
+            }
+            let tokens = self.model.vocab().tokenize(text.as_bytes(), true, true);
+            if tokens.is_empty() {
+                return Err(format!(
+                    "embeddings[{i}]: токенизатор вернул 0 токенов"
+                ));
+            }
+            if tokens.len() > limit {
+                return Err(format!(
+                    "embeddings[{i}]: {} токенов больше контекста {limit}; \
+                     сократите текст или увеличьте --ctx",
+                    tokens.len()
+                ));
+            }
+            max_tokens = max_tokens.max(tokens.len());
+            tokenized.push(tokens);
+        }
+        let n_ctx = u32::try_from(max_tokens)
+            .map_err(|_| "embeddings: контекст не влезает в u32".to_string())?;
+        let ne_ctx = NonZeroU32::new(n_ctx)
+            .ok_or_else(|| "embeddings: нулевой контекст".to_string())?;
+        let params = LlamaContextParams::default()
+            .with_n_ctx(Some(ne_ctx))
+            .with_n_batch(n_ctx)
+            .with_n_threads(self.opts.threads as i32)
+            .with_embeddings(true)
+            .with_pooling_type(LlamaPoolingType::Mean);
+        let mut ctx = self
+            .model
+            .new_context(&self.backend, params)
+            .map_err(|e| format!("embeddings-ctx: {e}"))?;
+        let mut batch = LlamaBatch::new(max_tokens, 1);
+        let mut out = Vec::with_capacity(texts.len());
+        for (i, tokens) in tokenized.iter().enumerate() {
+            batch.clear();
+            for (pos, t) in tokens.iter().enumerate() {
+                batch
+                    .add(*t, pos as i32, &[0], false)
+                    .map_err(|e| format!("embeddings[{i}]: batch: {e}"))?;
+            }
+            ctx.clear_kv_cache();
+            ctx.decode(&mut batch)
+                .map_err(|e| format!("embeddings[{i}]: decode: {e}"))?;
+            let pooled = ctx
+                .embeddings_seq_ith(0)
+                .map_err(|e| format!("embeddings[{i}]: pooling: {e}"))?;
+            let mut vector = pooled.to_vec();
+            if vector.is_empty() {
+                return Err(format!("embeddings[{i}]: пустой вектор"));
+            }
+            l2_normalize(&mut vector)?;
+            out.push(Embedding { vector, tokens: tokens.len() });
+        }
+        Ok(out)
     }
 
     /// Промпт хода: chat-template модели (Qwen/SmolLM2 — ChatML) или
@@ -1409,6 +1519,63 @@ mod tests {
         assert_eq!(probe.base_logits.len(), tokens.len() * probe.n_vocab);
         assert!(probe.hidden.iter().all(|x| x.is_finite()));
         assert!(probe.base_logits.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn l2_normalize_makes_unit_vector_and_rejects_bad_input() {
+        let mut v = vec![3.0f32, 4.0];
+        l2_normalize(&mut v).expect("нормализация");
+        assert!((v[0] - 0.6).abs() < 1e-6, "{v:?}");
+        assert!((v[1] - 0.8).abs() < 1e-6, "{v:?}");
+        assert!(l2_normalize(&mut [0.0, 0.0]).is_err());
+        assert!(l2_normalize(&mut [f32::NAN, 1.0]).is_err());
+        assert!(l2_normalize(&mut [1.0, f32::INFINITY]).is_err());
+    }
+
+    /// Эмбеддинги на настоящей GGUF: размерность одна на пачку, значения
+    /// конечны, норма ≈ 1, повтор детерминирован, пустой и слишком
+    /// длинный вход отклоняются до вычисления.
+    #[test]
+    fn embeddings_are_normalized_deterministic_and_limited_gated_by_env() {
+        let Some(path) = std::env::var("DI_NET_GGUF").ok() else {
+            return;
+        };
+        let mut m = LlamaChatModel::load(
+            Path::new(&path),
+            LlamaOptions { ctx_len: 128, ..LlamaOptions::default() },
+        )
+        .expect("GGUF загружается llama.cpp");
+        let inputs = vec![
+            "pub fn main() { println!(\"hi\"); }".to_string(),
+            "fn main() { println!(\"hi\"); }".to_string(),
+            "совершенно другой текст про кошек и собак".to_string(),
+        ];
+        let embs = m.embed_texts(&inputs).expect("embeddings");
+        assert_eq!(embs.len(), inputs.len());
+        let dim = embs[0].vector.len();
+        assert!(dim > 0, "нулевая размерность");
+        for e in &embs {
+            assert_eq!(e.vector.len(), dim, "размерность плавает");
+            assert!(e.tokens > 0, "usage без токенов");
+            assert!(e.vector.iter().all(|x| x.is_finite()), "NaN/∞ в векторе");
+            let norm: f64 = e
+                .vector
+                .iter()
+                .map(|x| f64::from(*x) * f64::from(*x))
+                .sum::<f64>()
+                .sqrt();
+            assert!((norm - 1.0).abs() < 1e-3, "норма {norm}");
+        }
+        let again = m.embed_text(&inputs[0]).expect("повтор");
+        assert_eq!(again.tokens, embs[0].tokens);
+        for (a, b) in again.vector.iter().zip(&embs[0].vector) {
+            assert!((a - b).abs() < 1e-5, "embedding не детерминирован: {a} vs {b}");
+        }
+        assert_ne!(embs[0].vector, embs[2].vector, "разные тексты дали один вектор");
+        assert!(m.embed_text("   ").is_err());
+        let long = "слово ".repeat(500);
+        let err = m.embed_text(&long).expect_err("лимит ctx");
+        assert!(err.contains("контекст"), "{err}");
     }
 
     /// JSON-режим на настоящей GGUF: грамматика обязана выдать объект,
