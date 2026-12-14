@@ -17,7 +17,9 @@ const DEFAULT_CTX: u32 = 2048;
 const DEFAULT_MAX_TOKENS: usize = 128;
 const DEFAULT_TEMP: f32 = 0.2;
 const DEFAULT_SWARM_TIMEOUT_MS: u64 = 15_000;
-const DEFAULT_SWARM_LISTEN: &str = "/ip4/127.0.0.1/tcp/0";
+/// `auto` = loopback + все поднятые LAN-интерфейсы (mDNS требует реальный
+/// IP интерфейса; на 0.0.0.0/loopback libp2p-mdns не отдаёт адрес соседу).
+const DEFAULT_SWARM_LISTEN: &str = "auto";
 
 struct Args {
     model: Option<PathBuf>,
@@ -116,7 +118,7 @@ fn usage() -> &'static str {
        --quality-gate N    роль --swarm-serve только при pass >= N (1..9);\n\
                            требует --model и --swarm-serve\n\
        --quality-out PATH  записать полный JSON зонда в файл\n\
-       --swarm-listen ADDR мост: ip:порт или multiaddr (/ip4/127.0.0.1/tcp/0)\n\
+       --swarm-listen ADDR мост: auto (loopback + LAN) | ip:порт | multiaddr\n\
        --swarm-peer ADDR   явный сосед, можно повторять (mDNS тоже работает)\n\
        --swarm-timeout-ms N ожидание ответа роя, 100..600000 (15000)\n\
        --swarm-seed PATH   ключ узла (~/.local/share/dinet/openai-swarm.seed)\n\

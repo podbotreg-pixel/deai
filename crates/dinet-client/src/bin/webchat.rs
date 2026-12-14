@@ -1907,12 +1907,18 @@ fn handle(
             let net_n = st.net_eras.load(Ordering::Relaxed);
             #[cfg(not(feature = "p2p"))]
             let net_n = 0u64;
+            // net_ready=1 — состав собран, сетевая нить ведёт эры; иначе
+            // клиент учится локально и ждёт соседей (наблюдаемость UI/тестов).
+            #[cfg(feature = "p2p")]
+            let net_ready = u8::from(st.net_ready.load(Ordering::Relaxed));
+            #[cfg(not(feature = "p2p"))]
+            let net_ready = 0u8;
             respond(
                 out,
                 "200 OK",
                 "text/plain",
                 &format!(
-                    "turns={turns}&pairs={pairs}&memory={mem}&teacher={}&eras={}&cps={}&acc={acc:.3}&model={model_name}&bg={bg_ticks}&info={info_n}&web={web_hits}&rules={rules_n}&qrs={quorum_n}&p2p={p2p_took}&lorap={lora_n}&trainl={trainl}&net={net_n}",
+                    "turns={turns}&pairs={pairs}&memory={mem}&teacher={}&eras={}&cps={}&acc={acc:.3}&model={model_name}&bg={bg_ticks}&info={info_n}&web={web_hits}&rules={rules_n}&qrs={quorum_n}&p2p={p2p_took}&lorap={lora_n}&trainl={trainl}&net={net_n}&net_ready={net_ready}",
                     e.valid.len(),
                     e.eras,
                     e.cps,
@@ -1944,9 +1950,10 @@ fn print_help() {
   --web N                web-фид фактов, сек (0 = выкл)
   -h, --help             эта справка
 
-Сеть включена по умолчанию в p2p-сборке. Raw-документы, чат и
-память остаются на устройстве; наружу идут только кадры роя и
-подписанные дельты обучения."#
+Сеть включена по умолчанию в p2p-сборке: p2p-мост слушает loopback +
+LAN-интерфейсы, соседи находятся через mDNS (--dial — явный fallback).
+Raw-документы, чат и память остаются на устройстве; наружу идут только
+кадры роя и подписанные дельты обучения."#
     );
 }
 
@@ -2180,19 +2187,29 @@ fn main() {
         // мост — ОДИН на узел (один TCP-сварм); нитям отдаём раздельные
         // ручки: infosync/LoRA — ссылки без loopback (свой кадр читают
         // из сети), СЕТЕВЫЕ ЭРЫ (--net) — сам мост (loopback печатейagit).
-        match dinet_p2p::GossipBridge::spawn(node_id, node_seed) {
+        // Сеть по умолчанию: loopback + LAN-интерфейсы. Иначе mDNS видит
+        // запросы, но не может вернуть соседу ни одного reachable-адреса.
+        match dinet_p2p::GossipBridge::spawn_lan(node_id, node_seed) {
             Err(e) => eprintln!("[p2p] мост не поднялся: {e}"),
             Ok(bridge) => {
-                if let Some(addr) = &bridge.addr {
-                    println!(
-                        "[p2p] мост узла {node_id} слушает {addr}{}",
-                        if dial_addrs.is_empty() {
-                            String::new()
-                        } else {
-                            format!(", dial {}", dial_addrs.join(", "))
-                        }
-                    );
-                }
+                let listeners = if bridge.addrs.is_empty() {
+                    "-".to_string()
+                } else {
+                    bridge
+                        .addrs
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                println!(
+                    "[p2p] мост узла {node_id} слушает {listeners}{}",
+                    if dial_addrs.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", dial {}", dial_addrs.join(", "))
+                    }
+                );
                 for d in &dial_addrs {
                     match d.parse() {
                         Ok(a) => bridge.dial(a),
@@ -2405,6 +2422,7 @@ document.getElementById('st').textContent='ходов: '+pairs.turns+' | пам�
 +' | web-фид: '+pairs.web+' тем (факты из сети)'
 +' | правил в контексте: '+pairs.rules+' (кворумных сетевых: '+pairs.qrs+')'
 +' | p2p-обмен: '+pairs.p2p+' принятых записей'
++' | сеть: '+(pairs.net_ready==='1'?'состав собран':'ждёт соседей')+' (сетевых эр: '+(pairs.net||0)+')'
 +' | LoRA от роя: '+pairs.lorap+' чужих адаптеров';});}
 /* системный Bootstrap: реально загрузился? нет — живём на собственной
    теме (no-bs), есть — пусть управляет кнопками/полями (has-bs). */

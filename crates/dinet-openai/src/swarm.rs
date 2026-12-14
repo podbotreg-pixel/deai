@@ -328,12 +328,21 @@ impl SwarmHandle {
                 RepMap::new()
             }
         };
-        let bridge = GossipBridge::spawn_on(me, seed, &opts.listen)?;
-        let listen_addr = bridge
-            .addr
-            .as_ref()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|| opts.listen.clone());
+        let bridge = if opts.listen == "auto" {
+            GossipBridge::spawn_lan(me, seed)?
+        } else {
+            GossipBridge::spawn_on(me, seed, &opts.listen)?
+        };
+        let listen_addr = if bridge.addrs.is_empty() {
+            opts.listen.clone()
+        } else {
+            bridge
+                .addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
         for peer in &opts.peers {
             bridge
                 .dial_str(peer)

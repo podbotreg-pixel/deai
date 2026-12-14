@@ -518,11 +518,20 @@ cargo build --release -p dinet-openai --features p2p
 ```
 --swarm                спрашивать рой (fallback локальный)
 --swarm-serve          принимать чужие InferAsk (compute-вклад)
---swarm-listen ADDR    мост: ip:порт или multiaddr (127.0.0.1/tcp/0)
+--swarm-listen ADDR    мост: auto (loopback + LAN, по умолчанию) |
+                       ip:порт | multiaddr
 --swarm-peer ADDR      явный сосед, можно повторять (mDNS — авто)
 --swarm-timeout-ms N   ожидание ответа, 100..600000 (15000)
 --swarm-seed PATH      ключ узла (~/.local/share/dinet/openai-swarm.seed)
 ```
+
+`auto` поднимает отдельный TCP-листенер на loopback и на каждом
+поднятом не-loopback IPv4-интерфейсе: libp2p-mdns игнорирует loopback и
+отдаёт соседу только адрес того интерфейса, на который пришёл запрос.
+Поэтому `0.0.0.0` здесь недостаточно. Для строго локального моста:
+`--swarm-listen /ip4/127.0.0.1/tcp/0`; для фиксированного адреса —
+`--swarm-listen /ip4/192.168.0.14/tcp/9888`. HTTP API при этом всегда
+остаётся loopback-only.
 
 Два процесса на одной машине: B считает Qwen и отдаёт compute, A
 (например, toy) спрашивает рой и получает ответ Qwen. HTTP-порт и порт

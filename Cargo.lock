@@ -793,6 +793,7 @@ dependencies = [
  "dinet-registry",
  "dinet-testkit",
  "futures",
+ "if-addrs",
  "libp2p",
  "libp2p-mdns",
  "tokio",

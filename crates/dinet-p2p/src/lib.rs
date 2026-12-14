@@ -352,8 +352,16 @@ fn build_swarm(seed: [u8; 32]) -> Result<(Swarm<NodeBehaviour>, PeerId), String>
         cfg,
     )
     .map_err(|e| format!("gossip: {e}"))?;
-    let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
-        .map_err(|e| format!("mdns: {e}"))?;
+    // Свежий узел должен находить соседей в реальном времени: дефолтные
+    // 5 минут — это «следующая волна» только после потери первого пакета.
+    let mdns = mdns::tokio::Behaviour::new(
+        mdns::Config {
+            query_interval: Duration::from_secs(10),
+            ..mdns::Config::default()
+        },
+        peer_id,
+    )
+    .map_err(|e| format!("mdns: {e}"))?;
     let behaviour = NodeBehaviour { gossip, mdns };
     let swarm = SwarmBuilder::with_existing_identity(key.clone())
         .with_tokio()
@@ -1653,47 +1661,113 @@ pub struct GossipBridge {
     queues: Vec<Arc<StdMutex<Vec<InFrame>>>>,
     /// Свой транспортный PeerId.
     pub peer: PeerId,
-    /// Свой адрес (или None, пока не известен).
+    /// Первый адрес (совместимость: локальные тесты и keeper).
     pub addr: Option<Multiaddr>,
+    /// ВСЕ адреса слушателей (loopback + LAN): их видит mDNS и может
+    /// выбрать сосед. Первый совпадает с `addr`.
+    pub addrs: Vec<Multiaddr>,
 }
 
 const CH_N: usize = 14; // SHARES..CH_REP (0..13): мост маршрутизирует все каналы
 const TOPIC_BASE: &str = "dinet/v0";
+
+/// Адреса авто-слушателя: loopback для локального dial + по одному
+/// адресу на каждый поднятый не-loopback IPv4-интерфейс. libp2p-mdns
+/// намеренно игнорирует loopback и отдаёт соседу только адрес,
+/// принадлежащий интерфейсу, на который пришёл запрос, — поэтому
+/// слушать 0.0.0.0 недостаточно, нужен КАЖДЫЙ реальный IP.
+pub fn lan_listen_addrs() -> Vec<String> {
+    let mut out = vec!["/ip4/127.0.0.1/tcp/0".to_string()];
+    match if_addrs::get_if_addrs() {
+        Ok(ifs) => {
+            for iface in ifs {
+                if !iface.is_oper_up() || iface.is_loopback() || iface.is_link_local() {
+                    continue;
+                }
+                if let std::net::IpAddr::V4(v4) = iface.ip() {
+                    let a = format!("/ip4/{v4}/tcp/0");
+                    if !out.contains(&a) {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+        Err(e) => eprintln!("[p2p] интерфейсы: {e} — слушаю только loopback"),
+    }
+    out
+}
 
 impl GossipBridge {
     /// Поднять сетевой поток узла; BLOCKS до готовности адреса (≤5 с).
     /// Подписки: `all` и `t{me.hex()}` по всем каналам моста.
     /// `me` обязан совпадать с pubkey ключа из `seed` (иначе кадры узла
     /// подписаны не тем адресом, на который он подписан слушать).
+    /// Loopback-вариант для тестов и локальных вызовов.
     pub fn spawn(me: NodeId, seed: [u8; 32]) -> Result<GossipBridge, String> {
         Self::spawn_on(me, seed, "/ip4/127.0.0.1/tcp/0")
+    }
+
+    /// Сеть по умолчанию: loopback + все поднятые LAN-интерфейсы.
+    /// Без этого mDNS в libp2p не может отдать соседу ни одного адреса.
+    pub fn spawn_lan(me: NodeId, seed: [u8; 32]) -> Result<GossipBridge, String> {
+        Self::spawn_multi(me, seed, &lan_listen_addrs())
     }
 
     /// То же с ЯВНЫМ адресом слушателя (смотритель роя держит постоянный
     /// порт, чтобы внешние клиенты — телефон — могли dial'ить по адресу).
     pub fn spawn_on(me: NodeId, seed: [u8; 32], listen: &str) -> Result<GossipBridge, String> {
+        Self::spawn_multi(me, seed, &[listen.to_string()])
+    }
+
+    fn spawn_multi(
+        me: NodeId,
+        seed: [u8; 32],
+        listens: &[String],
+    ) -> Result<GossipBridge, String> {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<BridgeCmd>();
         let queues: Vec<Arc<StdMutex<Vec<InFrame>>>> =
             (0..CH_N).map(|_| Arc::new(StdMutex::new(Vec::new()))).collect();
-        let ready: Arc<StdMutex<Option<(PeerId, Multiaddr)>>> = Arc::new(StdMutex::new(None));
+        // (peer, адреса по мере NewListenAddr): LAN-листенеры могут
+        // подниматься чуть позже первого — ждём весь набор, но не вечно.
+        let ready: Arc<StdMutex<Option<(PeerId, Vec<Multiaddr>)>>> =
+            Arc::new(StdMutex::new(None));
 
         let q = queues.clone();
         let r = ready.clone();
-        let listen = listen.to_string();
+        let listens: Vec<String> = listens.to_vec();
+        let want = listens.len().max(1);
         std::thread::Builder::new()
             .name(format!("dineth-{:04x}", me.short()))
-            .spawn(move || gossip_node_thread(me, seed, &listen, cmd_rx, q, r))
+            .spawn(move || gossip_node_thread(me, seed, &listens, cmd_rx, q, r))
             .map_err(|e| format!("thread: {e}"))?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got: Option<(PeerId, Vec<Multiaddr>)> = None;
         loop {
-            if let Some((peer, addr)) = ready.lock().expect("ready").clone() {
-                return Ok(GossipBridge { cmd_tx, queues, peer, addr: Some(addr) });
+            if let Some((peer, mut addrs)) = ready.lock().expect("ready").clone() {
+                addrs.dedup();
+                if addrs.len() >= want || std::time::Instant::now() > deadline {
+                    got = Some((peer, addrs));
+                    break;
+                }
             }
             if std::time::Instant::now() > deadline {
-                return Err("листенер не поднялся за 5с".into());
+                // Хотя бы первый адрес есть — работаем даже при сбое
+                // отдельного интерфейса (иначе сеть «пропадает» из-за
+                // одного down-адреса).
+                if got.is_none() {
+                    got = ready.lock().expect("ready").clone();
+                }
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match got {
+            Some((peer, addrs)) => {
+                let addr = addrs.first().cloned();
+                Ok(GossipBridge { cmd_tx, queues, peer, addr, addrs })
+            }
+            None => Err("листенер не поднялся за 5с".into()),
         }
     }
 
@@ -1759,10 +1833,10 @@ impl dinet_node::transport::Transport for GossipLink {
 fn gossip_node_thread(
     me: NodeId,
     seed: [u8; 32],
-    listen: &str,
+    listens: &[String],
     cmd_rx: std_mpsc::Receiver<BridgeCmd>,
     queues: Vec<Arc<StdMutex<Vec<InFrame>>>>,
-    ready: Arc<StdMutex<Option<(PeerId, Multiaddr)>>>,
+    ready: Arc<StdMutex<Option<(PeerId, Vec<Multiaddr>)>>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
@@ -1787,16 +1861,19 @@ fn gossip_node_thread(
                 return;
             }
         };
-        let ma: Multiaddr = match listen.parse() {
-            Ok(m) => m,
-            Err(e) => {
-                eprintln!("[bridge] слушатель {listen}: {e}");
-                return;
+        for listen in listens {
+            let ma: Multiaddr = match listen.parse() {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("[bridge] слушатель {listen}: {e}");
+                    continue;
+                }
+            };
+            if swarm.listen_on(ma).is_err() {
+                // Один недоступный интерфейс (исчез/down) не должен
+                // отменять остальные — сеть продолжает жить.
+                eprintln!("[bridge] listen не поднялся ({listen})");
             }
-        };
-        if swarm.listen_on(ma).is_err() {
-            eprintln!("[bridge] listen не поднялся ({listen})");
-            return;
         }
         // Подписки: все каналы моста, all + адресный (свой полный id).
         for ch in 0..CH_N as u8 {
@@ -1855,8 +1932,12 @@ fn gossip_node_thread(
             .await;
             match ev {
                 Ok(SwarmEvent::NewListenAddr { address, .. }) => {
-                    let addr = address.clone();
-                    *ready.lock().expect("ready") = Some((peer_id_of, addr));
+                    let mut slot = ready.lock().expect("ready");
+                    let (peer, addrs) = slot.get_or_insert_with(|| (peer_id_of, Vec::new()));
+                    if !addrs.contains(&address) {
+                        addrs.push(address);
+                    }
+                    *peer = peer_id_of;
                 }
                 Ok(SwarmEvent::Behaviour(NodeBehaviourEvent::Mdns(mdns::Event::Discovered(
                     list,
@@ -1864,6 +1945,7 @@ fn gossip_node_thread(
                     // найден сосед по локальной сети → авто-диал (без --dial)
                     for (peer_id, addr) in list {
                         if peer_id != peer_id_of {
+                            eprintln!("[p2p] mDNS: сосед {peer_id} по {addr}");
                             let _ = swarm.dial(addr);
                         }
                     }
@@ -1953,6 +2035,18 @@ mod tests {
     /// Полный адрес ключа из seed (тот же вывод, что у моста/узла).
     fn nid(seed: [u8; 32]) -> NodeId {
         NodeId::from_pubkey(&Ed25519Signer::from_seed(&seed).pubkey())
+    }
+
+    /// Авто-слушатель обязан содержать loopback и только валидные
+    /// multiaddr'а: иначе мост стартует «в пустоту» и mDNS молчит.
+    #[test]
+    fn lan_listen_addrs_are_valid_and_include_loopback() {
+        let addrs = lan_listen_addrs();
+        assert!(addrs.iter().any(|a| a.contains("/ip4/127.0.0.1/")));
+        for a in &addrs {
+            let ma: Multiaddr = a.parse().unwrap_or_else(|e| panic!("{a}: {e}"));
+            assert!(ma.to_string().contains("/tcp/0"), "порт 0 обязателен: {ma}");
+        }
     }
 
     /// Sim-состав 0..n в каноническом (лексикографическом) порядке.
